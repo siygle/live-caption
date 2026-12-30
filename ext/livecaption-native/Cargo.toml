@@ -47,7 +47,8 @@ sherpa-onnx = { version = "2.0.4", optional = true }
 llama-cpp-2 = { version = "0.1.161", optional = true, features = ["metal"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-sherpa-onnx = { version = "2.0.4", optional = true }
+# Windows 使用 shared DLL 避免預編譯 /MT 與 llama.cpp /MD 的 CRT 衝突，打包時隨附於 exe 同層目錄
+sherpa-onnx = { version = "2.0.4", optional = true, default-features = false, features = ["shared"] }
 # Windows 預設啟用 Vulkan，單一執行檔即可同時支援 NVIDIA / AMD / Intel GPU，無顯卡自動退回 CPU
 llama-cpp-2 = { version = "0.1.161", optional = true, features = ["vulkan"] }
 

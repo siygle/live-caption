@@ -20,6 +20,7 @@ concurrency:
 
 env:
   NSH_VERSION: "v0.11.1"
+  SHERPA_ONNX_VERSION: "2.0.4"
   CARGO_TERM_COLOR: always
 
 jobs:
@@ -28,10 +29,12 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 45
     env:
-      # Keep build paths short so MSVC PDB paths inside ggml-vulkan stay well under Windows MAX_PATH (260)
+      # Keep build paths short so MSVC PDB paths stay well under Windows MAX_PATH (260)
       CARGO_TARGET_DIR: C:\t
-      # Use Ninja instead of MSBuild to avoid Visual Studio ExternalProject_Add races in ggml-vulkan shaders
+      # Use Ninja + MSVC cl.exe (avoids MSBuild ExternalProject_Add races and Clang mismatch)
       CMAKE_GENERATOR: Ninja
+      CC: cl
+      CXX: cl
 
     steps:
       - name: Checkout repository
@@ -48,7 +51,7 @@ jobs:
       - name: Cache Cargo dependencies and build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: windows-v3
+          key: windows-v4
           workspaces: |
             ext/livecaption-native -> C:\t
             . -> C:\t
@@ -60,12 +63,26 @@ jobs:
           stripdown: true
           install_runtime: true
 
-      - name: Configure LLVM / Clang and verify tools
+      - name: Download sherpa-onnx Windows shared libraries
         shell: pwsh
         run: |
+          $dir = "C:\sherpa-onnx"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $tar = Join-Path $env:RUNNER_TEMP "sherpa-onnx-win.tar.bz2"
+          $url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/v${{ env.SHERPA_ONNX_VERSION }}/sherpa-onnx-v${{ env.SHERPA_ONNX_VERSION }}-win-x64-shared-MT-Release-lib.tar.bz2"
+          Invoke-WebRequest -Uri $url -OutFile $tar
+          tar -xjf $tar -C $dir
+          $libDir = (Get-ChildItem -Path $dir -Recurse -Filter "sherpa-onnx-c-api.dll" | Select-Object -First 1).DirectoryName
+          Write-Host "Resolved SHERPA_ONNX_LIB_DIR=$libDir"
+          "SHERPA_ONNX_LIB_DIR=$libDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $libDir | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Configure LIBCLANG_PATH and verify tools
+        shell: pwsh
+        run: |
+          # Only expose LIBCLANG_PATH for bindgen; do NOT prepend LLVM to PATH so CMake keeps using MSVC cl.exe
           if (Test-Path "C:\Program Files\LLVM\bin") {
             "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-            "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
           }
           ninja --version
           cmake --version
@@ -111,6 +128,19 @@ jobs:
           & nsh @argsList
           if ($LASTEXITCODE -ne 0) {
             exit $LASTEXITCODE
+          }
+
+          # Bundle sherpa-onnx & onnxruntime DLLs next to the packaged .exe and refresh the .zip
+          $exeFile = Get-ChildItem -Path $outDir -Recurse -Filter "*.exe" | Select-Object -First 1
+          if ($exeFile) {
+            $appDir = $exeFile.DirectoryName
+            Write-Host "Bundling Windows DLLs from $env:SHERPA_ONNX_LIB_DIR into $appDir"
+            Copy-Item -Path (Join-Path $env:SHERPA_ONNX_LIB_DIR "*.dll") -Destination $appDir -Force
+            $zipFile = Get-ChildItem -Path $outDir -Filter "*.zip" | Select-Object -First 1
+            if ($zipFile) {
+              Remove-Item -Path $zipFile.FullName -Force
+              Compress-Archive -Path $appDir -DestinationPath $zipFile.FullName -Force
+            }
           }
 
           Get-ChildItem -Path $outDir -Recurse -Depth 2 | Format-Table Name, Length
@@ -162,10 +192,22 @@ jobs:
       - name: Cache Cargo dependencies and build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: linux-v1
+          key: linux-v2
           workspaces: |
             ext/livecaption-native
             . -> target
+
+      - name: Download sherpa-onnx Linux shared libraries
+        run: |
+          mkdir -p "$RUNNER_TEMP/sherpa-onnx"
+          URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/v${SHERPA_ONNX_VERSION}/sherpa-onnx-v${SHERPA_ONNX_VERSION}-linux-x64-shared-lib.tar.bz2"
+          curl -fsSL "$URL" -o "$RUNNER_TEMP/sherpa-onnx.tar.bz2"
+          tar -xjf "$RUNNER_TEMP/sherpa-onnx.tar.bz2" -C "$RUNNER_TEMP/sherpa-onnx"
+          LIB_DIR=$(dirname "$(find "$RUNNER_TEMP/sherpa-onnx" -name 'libsherpa-onnx-c-api.so' | head -n 1)")
+          echo "Resolved SHERPA_ONNX_LIB_DIR=$LIB_DIR"
+          echo "SHERPA_ONNX_LIB_DIR=$LIB_DIR" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$LIB_DIR:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+          echo "RUSTFLAGS=-C link-arg=-Wl,-rpath,\$ORIGIN" >> "$GITHUB_ENV"
 
       - name: Install Native Shell CLI (nsh)
         run: |
@@ -194,13 +236,12 @@ jobs:
             nsh package --target linux -o dist/linux
           fi
 
-          # Bundle sherpa-onnx shared libraries alongside the Linux binary ($ORIGIN rpath)
-          SO_DIR=$(find target ext/livecaption-native/target -type f -name "libsherpa-onnx-c-api.so" -exec dirname {} \; 2>/dev/null | head -n 1 || true)
+          # Bundle sherpa-onnx & onnxruntime shared libraries next to the Linux binary ($ORIGIN rpath)
           APP_DIR=$(find dist/linux -mindepth 1 -maxdepth 1 -type d | head -n 1 || true)
           TAR_FILE=$(find dist/linux -maxdepth 1 -type f -name "*.tar.gz" | head -n 1 || true)
-          if [ -n "$SO_DIR" ] && [ -n "$APP_DIR" ]; then
-            echo "Bundling Linux shared libs from $SO_DIR into $APP_DIR"
-            cp -av "$SO_DIR"/libsherpa-onnx*.so* "$SO_DIR"/libonnxruntime*.so* "$APP_DIR"/ 2>/dev/null || true
+          if [ -n "$SHERPA_ONNX_LIB_DIR" ] && [ -n "$APP_DIR" ]; then
+            echo "Bundling Linux shared libs from $SHERPA_ONNX_LIB_DIR into $APP_DIR"
+            cp -av "$SHERPA_ONNX_LIB_DIR"/libsherpa-onnx*.so* "$SHERPA_ONNX_LIB_DIR"/libonnxruntime*.so* "$APP_DIR"/ 2>/dev/null || true
             if [ -n "$TAR_FILE" ]; then
               tar -C dist/linux -czf "$TAR_FILE" "$(basename "$APP_DIR")"
             fi
