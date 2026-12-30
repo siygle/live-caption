@@ -1,8 +1,8 @@
 {
   "name": "LiveCaption",
   "id": "com.example.livecaption",
-  "version": "1.0.0",
-  "build": 1,
+  "version": "1.0.1",
+  "build": 2,
   "dependencies": {
     "livecaption-native": {
       "path": "ext/livecaption-native"
