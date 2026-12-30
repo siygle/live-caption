@@ -1,0 +1,343 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>即時語音翻譯字幕 · LiveCaption</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --surface: #131a26;
+      --surface-active: #1a2436;
+      --border: #243045;
+      --text: #f8fafc;
+      --text-muted: #94a3b8;
+      --accent: #38bdf8;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --err: #ef4444;
+      --font-size: 24px;
+    }
+    body.light {
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --surface-active: #eef6ff;
+      --border: #e2e8f0;
+      --text: #0f172a;
+      --text-muted: #64748b;
+      --accent: #0284c7;
+    }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft JhengHei", "Noto Sans TC", sans-serif;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 12px 16px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+    .dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: var(--warn);
+      flex-shrink: 0;
+      box-shadow: 0 0 8px currentColor;
+    }
+    .dot.live { background: var(--ok); color: var(--ok); }
+    .dot.offline { background: var(--err); color: var(--err); }
+    .title-group {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+    }
+    .title {
+      font-size: 15px;
+      font-weight: 700;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .subtitle {
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+    .controls {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    button {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 10px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button.active {
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+    main {
+      flex: 1;
+      overflow-y: auto;
+      padding: 18px 16px 80px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      scroll-behavior: smooth;
+    }
+    .empty {
+      margin: auto;
+      text-align: center;
+      color: var(--text-muted);
+      max-width: 340px;
+      line-height: 1.7;
+      font-size: 15px;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 14px 16px;
+      transition: background 0.2s ease, border-color 0.2s ease;
+    }
+    .card.latest {
+      background: var(--surface-active);
+      border-color: var(--accent);
+    }
+    .meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      color: var(--text-muted);
+      margin-bottom: 6px;
+    }
+    .badge {
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      font-size: 11px;
+    }
+    .translated {
+      font-size: var(--font-size);
+      line-height: 1.5;
+      font-weight: 600;
+      word-break: break-word;
+    }
+    .original {
+      margin-top: 8px;
+      padding-top: 8px;
+      border-top: 1px dashed var(--border);
+      font-size: calc(var(--font-size) * 0.65);
+      line-height: 1.45;
+      color: var(--text-muted);
+      word-break: break-word;
+    }
+    .hidden { display: none !important; }
+    .jump-btn {
+      position: fixed;
+      right: 16px;
+      bottom: 18px;
+      background: var(--accent);
+      color: #ffffff;
+      border: none;
+      border-radius: 999px;
+      padding: 10px 16px;
+      font-size: 14px;
+      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <div id="statusDot" class="dot"></div>
+      <div class="title-group">
+        <div class="title">即時翻譯字幕</div>
+        <div id="statusText" class="subtitle">正在連線至主控端…</div>
+      </div>
+    </div>
+    <div class="controls">
+      <button id="btnBilingual" class="active" title="顯示原語對照">雙語</button>
+      <button id="btnSmaller" title="縮小字體">A-</button>
+      <button id="btnLarger" title="放大字體">A+</button>
+      <button id="btnTheme" title="切換深淺色">☀︎</button>
+    </div>
+  </header>
+
+  <main id="feed">
+    <div id="emptyState" class="empty">
+      已開啟即時字幕視窗。<br />
+      等待主控端開始收音與翻譯後，文字將即時顯示於此。
+    </div>
+  </main>
+
+  <button id="jumpBtn" class="jump-btn hidden">↓ 回到最新字幕</button>
+
+  <script>
+    const feed = document.getElementById("feed");
+    const emptyState = document.getElementById("emptyState");
+    const statusDot = document.getElementById("statusDot");
+    const statusText = document.getElementById("statusText");
+    const btnBilingual = document.getElementById("btnBilingual");
+    const btnSmaller = document.getElementById("btnSmaller");
+    const btnLarger = document.getElementById("btnLarger");
+    const btnTheme = document.getElementById("btnTheme");
+    const jumpBtn = document.getElementById("jumpBtn");
+
+    let showOriginal = true;
+    let fontSize = Number(localStorage.getItem("lc_font_size") || 24);
+    let autoScroll = true;
+    let targetLabel = "華語（繁體中文）";
+    let entries = [];
+
+    function applyFontSize() {
+      document.documentElement.style.setProperty("--font-size", fontSize + "px");
+      localStorage.setItem("lc_font_size", String(fontSize));
+    }
+    applyFontSize();
+
+    if (localStorage.getItem("lc_theme") === "light") {
+      document.body.classList.add("light");
+      btnTheme.textContent = "☾";
+    }
+
+    btnSmaller.addEventListener("click", () => {
+      fontSize = Math.max(16, fontSize - 3);
+      applyFontSize();
+    });
+    btnLarger.addEventListener("click", () => {
+      fontSize = Math.min(48, fontSize + 3);
+      applyFontSize();
+    });
+    btnTheme.addEventListener("click", () => {
+      const light = document.body.classList.toggle("light");
+      btnTheme.textContent = light ? "☾" : "☀︎";
+      localStorage.setItem("lc_theme", light ? "light" : "dark");
+    });
+    btnBilingual.addEventListener("click", () => {
+      showOriginal = !showOriginal;
+      btnBilingual.classList.toggle("active", showOriginal);
+      render();
+    });
+
+    feed.addEventListener("scroll", () => {
+      const distFromBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight;
+      autoScroll = distFromBottom < 72;
+      jumpBtn.classList.toggle("hidden", autoScroll);
+    });
+    jumpBtn.addEventListener("click", () => {
+      autoScroll = true;
+      jumpBtn.classList.add("hidden");
+      feed.scrollTop = feed.scrollHeight;
+    });
+
+    function escapeHtml(s) {
+      return String(s || "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;");
+    }
+
+    function render() {
+      if (!entries.length) {
+        feed.innerHTML = "";
+        feed.appendChild(emptyState);
+        return;
+      }
+      const html = entries.map((item, idx) => {
+        const isLatest = idx === entries.length - 1;
+        const hasDiff = item.original && item.original.trim() !== item.translated.trim();
+        return `
+          <article class="card ${isLatest ? "latest" : ""}">
+            <div class="meta">
+              <span>${escapeHtml(item.timestamp)}</span>
+              <span class="badge">${escapeHtml(item.target_label || targetLabel)}</span>
+            </div>
+            <div class="translated">${escapeHtml(item.translated)}</div>
+            ${showOriginal && hasDiff ? `<div class="original">原語：${escapeHtml(item.original)}</div>` : ""}
+          </article>
+        `;
+      }).join("");
+      feed.innerHTML = html;
+      if (autoScroll) {
+        feed.scrollTop = feed.scrollHeight;
+      }
+    }
+
+    function setStatus(state, text) {
+      statusDot.className = "dot " + state;
+      statusText.textContent = text;
+    }
+
+    function connect() {
+      const proto = location.protocol === "https:" ? "wss:" : "ws:";
+      const ws = new WebSocket(`${proto}//${location.host}/ws`);
+
+      ws.onopen = () => {
+        setStatus("live", `已連線 · 目標語言：${targetLabel}`);
+      };
+
+      ws.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.type === "snapshot") {
+            targetLabel = msg.target_label || targetLabel;
+            entries = Array.isArray(msg.captions) ? msg.captions : [];
+            setStatus("live", `已連線 · 目標語言：${targetLabel}`);
+            render();
+          } else if (msg.type === "caption" && msg.entry) {
+            entries.push(msg.entry);
+            if (entries.length > 200) entries.shift();
+            render();
+          } else if (msg.type === "target_changed") {
+            targetLabel = msg.target_label || targetLabel;
+            setStatus("live", `已連線 · 目標語言：${targetLabel}`);
+          } else if (msg.type === "clear") {
+            entries = [];
+            render();
+          }
+        } catch (err) {
+          console.error("Failed to parse message", err);
+        }
+      };
+
+      ws.onclose = () => {
+        setStatus("offline", "連線中斷，2 秒後自動重連…");
+        setTimeout(connect, 2000);
+      };
+
+      ws.onerror = () => {
+        ws.close();
+      };
+    }
+
+    connect();
+  </script>
+</body>
+</html>

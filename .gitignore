@@ -1,0 +1,6 @@
+.nsh/
+target/
+ext/*/target/
+models/
+.DS_Store
+*.part

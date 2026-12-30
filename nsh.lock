@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "packages": [
+    {
+      "name": "livecaption-native",
+      "version": "0.1.0",
+      "path": "ext/livecaption-native",
+      "module": "livecaption-native"
+    }
+  ]
+}

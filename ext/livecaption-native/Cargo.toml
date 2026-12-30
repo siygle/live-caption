@@ -1,0 +1,58 @@
+[package]
+name = "livecaption-native"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[features]
+# 預設啟用內嵌開源 AI 引擎（sherpa-onnx 語音辨識/VAD + llama-cpp-2 內嵌即時翻譯，零外部依賴）。
+# 若僅快速開發 UI 或在無 CMake 環境做單元測試，可使用 `--no-default-features`。
+default = ["ai-engines"]
+ai-engines = ["dep:sherpa-onnx", "dep:llama-cpp-2"]
+# Windows / Linux 若有安裝 NVIDIA CUDA Toolkit，可額外啟用 CUDA 加速
+cuda = ["llama-cpp-2?/cuda"]
+
+[dependencies]
+nsh-core = "0.11.1"
+
+# 外部音源擷取（Windows WASAPI / macOS CoreAudio / Linux ALSA）
+cpal = "0.15"
+
+# 內嵌非同步執行期與單埠 HTTP + WebSocket 觀眾字幕廣播伺服器
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util"] }
+tokio-tungstenite = "0.28"
+futures-util = "0.3"
+
+# 內建開源模型下載器（rustls，Windows 免 OpenSSL 依賴）
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+
+# QR Code、區網 IP 偵測、繁體中文轉換（純 Rust 內嵌詞表）、序列化與基礎工具
+qrcode = { version = "0.14", default-features = false }
+local-ip-address = "0.6"
+zhconv = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+chrono = "0.4"
+parking_lot = "0.12"
+tracing = "0.1"
+
+# 內嵌開源 ASR + Silero VAD（ONNX Runtime，支援 DirectML / CoreML / CUDA / CPU）
+sherpa-onnx = { version = "2.0.4", optional = true }
+
+# 內嵌開源即時翻譯 LLM（llama.cpp 進程內編譯，無需 Ollama 或任何外部伺服器）
+# 依目標作業系統自動選擇跨顯卡加速後端，並在執行期自動偵測降級至 CPU：
+[target.'cfg(target_os = "macos")'.dependencies]
+llama-cpp-2 = { version = "0.1.161", optional = true, features = ["metal"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+# Windows 預設啟用 Vulkan，單一執行檔即可同時支援 NVIDIA / AMD / Intel GPU，無顯卡自動退回 CPU
+llama-cpp-2 = { version = "0.1.161", optional = true, features = ["vulkan"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+llama-cpp-2 = { version = "0.1.161", optional = true, features = ["vulkan"] }
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"
