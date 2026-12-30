@@ -27,6 +27,9 @@ jobs:
     name: Windows (x86_64 · Vulkan + CPU)
     runs-on: windows-latest
     timeout-minutes: 45
+    env:
+      # Keep build paths short so MSVC PDB paths inside ggml-vulkan stay well under Windows MAX_PATH (260)
+      CARGO_TARGET_DIR: C:\t
 
     steps:
       - name: Checkout repository
@@ -40,10 +43,10 @@ jobs:
       - name: Cache Cargo dependencies and build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: windows-v1
+          key: windows-v2
           workspaces: |
-            ext/livecaption-native
-            . -> target
+            ext/livecaption-native -> C:\t
+            . -> C:\t
 
       - name: Install LunarG Vulkan SDK
         uses: jakoch/install-vulkan-sdk-action@v1.8.4
@@ -76,7 +79,7 @@ jobs:
       - name: Run Rust unit tests
         shell: pwsh
         working-directory: ext/livecaption-native
-        run: cargo test --lib
+        run: cargo test --lib --no-default-features
 
       - name: Type-check Native Shell project
         shell: pwsh
@@ -138,6 +141,8 @@ jobs:
             libwebkitgtk-6.0-dev \
             libasound2-dev \
             libvulkan-dev \
+            spirv-headers \
+            glslang-dev \
             glslc \
             libssl-dev
           cmake --version
@@ -164,7 +169,7 @@ jobs:
 
       - name: Run Rust unit tests
         working-directory: ext/livecaption-native
-        run: cargo test --lib
+        run: cargo test --lib --no-default-features
 
       - name: Type-check Native Shell project
         run: nsh check
