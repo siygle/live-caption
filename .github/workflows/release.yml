@@ -30,10 +30,15 @@ jobs:
     env:
       # Keep build paths short so MSVC PDB paths inside ggml-vulkan stay well under Windows MAX_PATH (260)
       CARGO_TARGET_DIR: C:\t
+      # Use Ninja instead of MSBuild to avoid Visual Studio ExternalProject_Add races in ggml-vulkan shaders
+      CMAKE_GENERATOR: Ninja
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Setup MSVC Developer Command Prompt
+        uses: ilammy/msvc-dev-cmd@v1
 
       - name: Setup Rust (MSVC)
         uses: dtolnay/rust-toolchain@stable
@@ -43,7 +48,7 @@ jobs:
       - name: Cache Cargo dependencies and build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: windows-v2
+          key: windows-v3
           workspaces: |
             ext/livecaption-native -> C:\t
             . -> C:\t
@@ -62,6 +67,7 @@ jobs:
             "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
             "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
           }
+          ninja --version
           cmake --version
           glslc --version
           rustc --version
@@ -186,6 +192,18 @@ jobs:
             nsh package --target linux -o dist/linux --app-version "$VER"
           else
             nsh package --target linux -o dist/linux
+          fi
+
+          # Bundle sherpa-onnx shared libraries alongside the Linux binary ($ORIGIN rpath)
+          SO_DIR=$(find target ext/livecaption-native/target -type f -name "libsherpa-onnx-c-api.so" -exec dirname {} \; 2>/dev/null | head -n 1 || true)
+          APP_DIR=$(find dist/linux -mindepth 1 -maxdepth 1 -type d | head -n 1 || true)
+          TAR_FILE=$(find dist/linux -maxdepth 1 -type f -name "*.tar.gz" | head -n 1 || true)
+          if [ -n "$SO_DIR" ] && [ -n "$APP_DIR" ]; then
+            echo "Bundling Linux shared libs from $SO_DIR into $APP_DIR"
+            cp -av "$SO_DIR"/libsherpa-onnx*.so* "$SO_DIR"/libonnxruntime*.so* "$APP_DIR"/ 2>/dev/null || true
+            if [ -n "$TAR_FILE" ]; then
+              tar -C dist/linux -czf "$TAR_FILE" "$(basename "$APP_DIR")"
+            fi
           fi
 
           ls -lh dist/linux

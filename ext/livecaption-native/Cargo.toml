@@ -40,18 +40,20 @@ parking_lot = "0.12"
 tracing = "0.1"
 
 # 內嵌開源 ASR + Silero VAD（ONNX Runtime，支援 DirectML / CoreML / CUDA / CPU）
-sherpa-onnx = { version = "2.0.4", optional = true }
-
-# 內嵌開源即時翻譯 LLM（llama.cpp 進程內編譯，無需 Ollama 或任何外部伺服器）
+# 與內嵌開源即時翻譯 LLM（llama.cpp 進程內編譯，無需 Ollama 或任何外部伺服器）
 # 依目標作業系統自動選擇跨顯卡加速後端，並在執行期自動偵測降級至 CPU：
 [target.'cfg(target_os = "macos")'.dependencies]
+sherpa-onnx = { version = "2.0.4", optional = true }
 llama-cpp-2 = { version = "0.1.161", optional = true, features = ["metal"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+sherpa-onnx = { version = "2.0.4", optional = true }
 # Windows 預設啟用 Vulkan，單一執行檔即可同時支援 NVIDIA / AMD / Intel GPU，無顯卡自動退回 CPU
 llama-cpp-2 = { version = "0.1.161", optional = true, features = ["vulkan"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# Linux 使用 shared 模式隔離預編譯 libonnxruntime.so 與本機 GCC 13 llama.cpp 的 libstdc++ ABI
+sherpa-onnx = { version = "2.0.4", optional = true, default-features = false, features = ["shared"] }
 llama-cpp-2 = { version = "0.1.161", optional = true, features = ["vulkan"] }
 
 [target.'cfg(target_os = "macos")'.build-dependencies]
