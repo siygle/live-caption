@@ -50,6 +50,7 @@ const DEFAULT_SNAPSHOT: EngineSnapshot = {
   translator_label: "Qwen2.5-3B（推薦）",
   asr_ready: false,
   translator_ready: false,
+  system_audio_supported: false,
   selected_device: null,
   audio_level: 0,
   speech_detected: false,
@@ -522,19 +523,23 @@ function App() {
                       目前音源：{snapshot().selected_device ?? "系統預設輸入"}
                     </Text>
                     <Text class="text-muted-foreground" style={{ fontSize: 11 }}>
-                      想用 Chrome / YouTube 影片測試？點選右側「Chrome 影片音訊」直接擷取系統聲音，或匯入本機影片檔。
+                      {snapshot().system_audio_supported
+                        ? "想用 Chrome / YouTube 影片測試？點選右側「Chrome 影片音訊」直接擷取系統聲音，或匯入本機影片檔。"
+                        : "目前環境未偵測到系統音訊迴路工具（Linux 可安裝 pipewire-pulse / pulseaudio-utils），請選用麥克風或直接匯入本機影片／音訊檔。"}
                     </Text>
                   </View>
 
                   <View style={{ flexDirection: "row", gap: 6 }}>
-                    <InteractiveButton
-                      variant={isSystemAudioSelected() ? "primary" : "accent"}
-                      onPress={quickUseSystemAudio}
-                    >
-                      <Text style={{ color: "#ffffff", fontSize: 12, fontWeight: "700" }}>
-                        {isSystemAudioSelected() ? "✓ Chrome 影片音訊" : "擷取 Chrome 音訊"}
-                      </Text>
-                    </InteractiveButton>
+                    <If when={snapshot().system_audio_supported}>
+                      <InteractiveButton
+                        variant={isSystemAudioSelected() ? "primary" : "accent"}
+                        onPress={quickUseSystemAudio}
+                      >
+                        <Text style={{ color: "#ffffff", fontSize: 12, fontWeight: "700" }}>
+                          {isSystemAudioSelected() ? "✓ Chrome 影片音訊" : "擷取 Chrome 音訊"}
+                        </Text>
+                      </InteractiveButton>
+                    </If>
 
                     <InteractiveButton variant="secondary" onPress={importVideoOrAudioFile}>
                       <Text style={{ color: "#f8fafc", fontSize: 12, fontWeight: "600" }}>

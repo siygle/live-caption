@@ -1,3 +1,4 @@
+use crate::asr::collapse_repetitions;
 use crate::church::{apply_church_corrections, build_sermon_prompt_addon};
 use crate::hardware::should_try_llm_gpu;
 use crate::models::ModelManager;
@@ -202,7 +203,8 @@ impl<'a> TranslatorSession<'a> {
         {
             let raw_out = self.generate_with_prefix_cache(&prefix, cleaned)?;
             let sanitized = sanitize_translation(&raw_out, cleaned, target);
-            let final_text = apply_church_corrections(&sanitized, sermon);
+            let guarded = guard_translation_sanity(&sanitized, cleaned, sermon);
+            let final_text = apply_church_corrections(&guarded, sermon);
             self.push_context(cleaned.to_string(), final_text.clone());
             Ok(final_text)
         }
@@ -387,14 +389,13 @@ fn default_gpu_backend_label() -> &'static str {
 pub fn build_chatml_prefix(target: TargetLanguage, sermon: &SermonSettings) -> String {
     let base_system = match target {
         TargetLanguage::Mandarin => {
-            "你是台灣現場即時口譯字幕專家。輸入為台語與華語夾雜的語音辨識文字。\
-             請將內容精準、自然地轉寫並翻譯成流暢的「台灣繁體中文（華語）」，務必全程使用繁體中文字（不可使用簡體字）。\
-             修正台語諧音錯字與語氣詞，保留原意。\
-             嚴格規則：只輸出翻譯後的繁體中文單行字幕，絕對不要加引號、解釋、註解或前綴。"
+            "你是台灣現場即時口譯與字幕校對專家。輸入為華語或台語華語夾雜的語音辨識文字。\
+             【最小幅度校正原則】：若輸入已經是華語，只修正明顯同音錯字與標點，盡量保持原詞原句，絕對不可任意改寫、增刪原意或替換專有名詞；若輸入包含台語，再忠實譯為自然流暢的台灣繁體中文（不可使用簡體字）。\
+             嚴格規則：只輸出校正／翻譯後的繁體中文單行字幕，絕對不要加引號、解釋、註解或前綴。"
         }
         TargetLanguage::Taigi => {
             "你是台灣台語現場即時字幕專家。輸入為華語或台語華語夾雜的語音辨識文字。\
-             請將內容自然轉譯為道地的台灣台語，並一律使用教育部推薦台語漢字書寫（例如：逐家、今仔日、毋是、啥物、遮爾、佗位、按呢、敢有、足歡喜）。\
+             請將內容忠實轉譯為道地的台灣台語，並一律使用教育部推薦台語漢字書寫（例如：逐家、今仔日、毋是、啥物、遮爾、佗位、按呢、敢有、足歡喜），不可增刪或扭曲原意。\
              嚴格規則：只輸出台語漢字單行字幕，不要輸出華語原句，不要加羅馬拼音、注音、引號或任何說明。"
         }
         TargetLanguage::Passthrough => "請原樣輸出輸入文字，不要修改。",
@@ -414,8 +415,8 @@ pub fn build_chatml_prefix(target: TargetLanguage, sermon: &SermonSettings) -> S
                 "大家平安，今天我們要來看羅馬書第八章，求聖神帶領，阿們。",
             ),
             (
-                "上帝的恩典遮爾大，咱著感謝神。",
-                "上帝的恩典這麼大，我們要感謝上帝。",
+                "主耶穌用寶血洗淨我們的罪，賜給我們永生。",
+                "主耶穌用寶血洗淨我們的罪，賜給我們永生。",
             ),
         ],
         (TargetLanguage::Mandarin, ChurchProfile::MandarinChurch) => &[
@@ -424,8 +425,8 @@ pub fn build_chatml_prefix(target: TargetLanguage, sermon: &SermonSettings) -> S
                 "大家平安，今天我們要來看羅馬書第八章，求聖靈帶領，阿們。",
             ),
             (
-                "弟兄姐妹，咱著靠主耶蘇的恩典悔改。",
-                "弟兄姊妹，我們要靠主耶穌的恩典悔改。",
+                "耶穌說我若不洗你的腳，你就與我無關，寶血洗淨我們的罪。",
+                "耶穌說我若不洗你的腳，你就與我無關，寶血洗淨我們的罪。",
             ),
         ],
         (TargetLanguage::Mandarin, ChurchProfile::General) => &[
@@ -506,15 +507,51 @@ pub fn sanitize_translation(raw: &str, fallback: &str, target: TargetLanguage) -
         cleaned.as_str()
     };
 
+    let deduped = collapse_repetitions(text);
+
     // 確保 100% 輸出繁體中文：
     // - 華語／純辨識：採台灣繁體中文＋台灣慣用詞（ZhTW）
     // - 台語台文：採標準繁體字形（ZhHant），完整保留台語用字
     match target {
-        TargetLanguage::Taigi => zhconv(text, Variant::ZhHant),
+        TargetLanguage::Taigi => zhconv(&deduped, Variant::ZhHant),
         TargetLanguage::Mandarin | TargetLanguage::Passthrough => {
-            crate::asr::to_taiwan_traditional(text)
+            crate::asr::to_taiwan_traditional(&deduped)
         }
     }
+}
+
+/// 防護小型翻譯 LLM（如 1.5B）在講道場合出現嚴重幻覺、暴增輸出或替換關鍵聖禮／地名
+pub fn guard_translation_sanity(
+    translated: &str,
+    source: &str,
+    sermon: &SermonSettings,
+) -> String {
+    let src_len = source.chars().count();
+    let out_len = translated.chars().count();
+
+    if out_len == 0 {
+        return source.to_string();
+    }
+
+    // 防護 1：譯文長度異常暴增（超過原文 2 倍 + 16 字，極高機率是小模型開始自言自語或腦補解釋）
+    if src_len >= 6 && out_len > src_len * 2 + 16 {
+        tracing::warn!(
+            "Rejected hallucinated LLM expansion (src={src_len} chars, out={out_len} chars)"
+        );
+        return source.to_string();
+    }
+
+    // 防護 2：講道模式保護關鍵聖禮與地名不被小模型亂替換（如實測「洗腳」→「洗禮」、「亞細亞」→「羅馬」）
+    if sermon.profile.is_sermon_mode() {
+        if source.contains("洗腳") && !translated.contains("洗腳") && translated.contains("洗禮") {
+            return translated.replace("洗禮", "洗腳");
+        }
+        if source.contains("亞細亞") && !translated.contains("亞細亞") && translated.contains("羅馬") {
+            return translated.replace("羅馬", "亞細亞");
+        }
+    }
+
+    translated.to_string()
 }
 
 #[cfg(test)]
@@ -525,7 +562,7 @@ mod tests {
     fn builds_clean_chatml_prompt_for_taigi_mandarin_and_sermon_mode() {
         let general = SermonSettings::default();
         let p_zh = build_chatml_prefix(TargetLanguage::Mandarin, &general);
-        assert!(p_zh.contains("台灣繁體中文（華語）"));
+        assert!(p_zh.contains("最小幅度校正原則"));
 
         let p_tw = build_chatml_prefix(TargetLanguage::Taigi, &general);
         assert!(p_tw.contains("教育部推薦台語漢字"));
@@ -545,7 +582,7 @@ mod tests {
     }
 
     #[test]
-    fn sanitizes_llm_output_and_converts_to_traditional_chinese() {
+    fn sanitizes_llm_output_and_guards_sermon_terms() {
         assert_eq!(
             sanitize_translation(
                 "  「大家好，今天天气真好，欢迎测试视频软件」<|im_end|>\n多餘說明",
@@ -561,6 +598,27 @@ mod tests {
         assert_eq!(
             sanitize_translation("逐家好，今仔日足欢喜来到遮", "原文", TargetLanguage::Taigi),
             "逐家好，今仔日足歡喜來到遮"
+        );
+
+        let sermon = SermonSettings {
+            profile: ChurchProfile::MandarinChurch,
+            ..Default::default()
+        };
+        assert_eq!(
+            guard_translation_sanity("今天講洗禮的意義", "今天講洗腳的意義", &sermon),
+            "今天講洗腳的意義"
+        );
+        assert_eq!(
+            guard_translation_sanity("寫信給羅馬七家教會", "寫信給亞細亞七家教會", &sermon),
+            "寫信給亞細亞七家教會"
+        );
+        assert_eq!(
+            guard_translation_sanity(
+                "這是一段模型自己腦補編造出來的超長解釋文字內容而且遠遠超過原本簡短的語句長度非常不合理",
+                "今天感謝主恩典",
+                &sermon
+            ),
+            "今天感謝主恩典"
         );
     }
 

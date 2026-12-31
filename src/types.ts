@@ -71,6 +71,7 @@ export interface EngineSnapshot {
   translator_label: string;
   asr_ready: boolean;
   translator_ready: boolean;
+  system_audio_supported: boolean;
   selected_device: string | null;
   audio_level: number;
   speech_detected: boolean;

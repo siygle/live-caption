@@ -12,7 +12,23 @@ pub const TARGET_SAMPLE_RATE: u32 = 16_000;
 pub const SYSTEM_AUDIO_DEVICE_ID: &str = "__system_audio__";
 pub const SYSTEM_AUDIO_DEVICE_NAME: &str = "電腦系統音訊（Chrome / YouTube 影片迴路）";
 
-/// 列舉系統上所有可用的外部／內建音訊輸入裝置，並在 macOS / Windows 上置頂「電腦系統音訊迴路」
+/// 判斷目前作業系統環境是否支援「電腦系統音訊迴路」（macOS Process Tap / Windows WASAPI / Linux PipeWire·PulseAudio）
+pub fn system_audio_supported() -> bool {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        true
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_loopback::is_available()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        false
+    }
+}
+
+/// 列舉系統上所有可用的外部／內建音訊輸入裝置，並在支援迴路擷取的平台上置頂「電腦系統音訊迴路」
 pub fn list_input_devices() -> Vec<AudioDeviceInfo> {
     let host = cpal::default_host();
     let default_name = host
@@ -22,8 +38,7 @@ pub fn list_input_devices() -> Vec<AudioDeviceInfo> {
 
     let mut out = Vec::new();
 
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    {
+    if system_audio_supported() {
         out.push(AudioDeviceInfo {
             id: SYSTEM_AUDIO_DEVICE_ID.to_string(),
             name: SYSTEM_AUDIO_DEVICE_NAME.to_string(),
@@ -60,12 +75,14 @@ pub fn list_input_devices() -> Vec<AudioDeviceInfo> {
     out
 }
 
-/// 持有正在執行中的音訊擷取串流（支援 cpal 外部音源、Windows WASAPI Loopback 與 macOS CoreAudio Process Tap）
+/// 持有正在執行中的音訊擷取串流（支援 cpal 外部音源、Windows WASAPI Loopback、macOS CoreAudio Process Tap 與 Linux PipeWire/PulseAudio Monitor）
 #[allow(dead_code)]
 pub enum AudioCaptureHandle {
     Cpal(Stream),
     #[cfg(target_os = "macos")]
     MacOsTap(MacOsSystemTap),
+    #[cfg(target_os = "linux")]
+    LinuxLoopback(linux_loopback::LinuxSystemLoopback),
 }
 
 impl AudioCaptureHandle {
@@ -91,7 +108,16 @@ impl AudioCaptureHandle {
                 return start_windows_loopback(audio_tx, rms_bits);
             }
 
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            #[cfg(target_os = "linux")]
+            {
+                let loopback = linux_loopback::LinuxSystemLoopback::start(audio_tx, rms_bits)?;
+                return Ok((
+                    Self::LinuxLoopback(loopback),
+                    SYSTEM_AUDIO_DEVICE_NAME.to_string(),
+                ));
+            }
+
+            #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
             {
                 return Err(anyhow!("此作業系統暫不支援系統音訊迴路，請改選實體或虛擬輸入裝置。"));
             }
@@ -321,6 +347,143 @@ mod macos_tap_ffi {
 
 #[cfg(target_os = "macos")]
 use macos_tap_ffi::MacOsSystemTap;
+
+/// Linux 系統音訊迴路擷取（支援 PipeWire `pipewire-pulse` / PulseAudio `parec` 與原生 `pw-record`）
+#[cfg(target_os = "linux")]
+mod linux_loopback {
+    use super::*;
+    use std::io::Read;
+    use std::process::{Child, Stdio};
+    use std::sync::atomic::AtomicBool;
+
+    fn find_in_path(bin: &str) -> bool {
+        let Some(paths) = std::env::var_os("PATH") else {
+            return false;
+        };
+        std::env::split_paths(&paths).any(|dir| dir.join(bin).is_file())
+    }
+
+    pub fn is_available() -> bool {
+        find_in_path("parec") || find_in_path("pw-record")
+    }
+
+    fn resolve_default_monitor() -> String {
+        if let Ok(out) = Command::new("pactl").arg("get-default-sink").output() {
+            if out.status.success() {
+                let sink = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !sink.is_empty() {
+                    return format!("{sink}.monitor");
+                }
+            }
+        }
+        "@DEFAULT_MONITOR@".to_string()
+    }
+
+    pub struct LinuxSystemLoopback {
+        child: Option<Child>,
+        stop_flag: Arc<AtomicBool>,
+    }
+
+    impl LinuxSystemLoopback {
+        pub fn start(
+            audio_tx: mpsc::Sender<Vec<f32>>,
+            rms_bits: Arc<AtomicU32>,
+        ) -> Result<Self> {
+            let mut child = if find_in_path("parec") {
+                let monitor = resolve_default_monitor();
+                Command::new("parec")
+                    .args([
+                        "--format=float32le",
+                        "--rate=16000",
+                        "--channels=1",
+                        "--latency-msec=80",
+                        "--device",
+                        &monitor,
+                    ])
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .context("無法啟動 Linux `parec` 擷取系統音訊迴路（請確認 PipeWire / PulseAudio 服務正常）")?
+            } else if find_in_path("pw-record") {
+                Command::new("pw-record")
+                    .args([
+                        "--format=f32",
+                        "--rate=16000",
+                        "--channels=1",
+                        "-P",
+                        "stream.capture.sink=true",
+                        "-",
+                    ])
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .context("無法啟動 Linux `pw-record` 擷取 PipeWire 系統音訊")?
+            } else {
+                return Err(anyhow!(
+                    "此 Linux 環境未安裝 `parec`（pipewire-pulse / pulseaudio-utils）或 `pw-record`（pipewire-audio），無法擷取系統音訊迴路。"
+                ));
+            };
+
+            let mut stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| anyhow!("無法開啟 Linux 系統音訊迴路串流管線"))?;
+
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            let stop_reader = stop_flag.clone();
+
+            std::thread::Builder::new()
+                .name("livecaption-linux-loopback".to_string())
+                .spawn(move || {
+                    // 每次讀取 100ms（1600 samples * 4 bytes = 6400 bytes）
+                    let mut buf = [0u8; 6400];
+                    let mut leftover: Vec<u8> = Vec::with_capacity(16);
+
+                    while !stop_reader.load(Ordering::Relaxed) {
+                        match stdout.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                leftover.extend_from_slice(&buf[..n]);
+                                let usable = (leftover.len() / 4) * 4;
+                                if usable == 0 {
+                                    continue;
+                                }
+                                let samples: Vec<f32> = leftover[..usable]
+                                    .chunks_exact(4)
+                                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                                    .collect();
+                                leftover.drain(..usable);
+
+                                let energy: f32 = samples.iter().map(|v| v * v).sum::<f32>()
+                                    / samples.len().max(1) as f32;
+                                let rms = energy.sqrt().clamp(0.0, 1.0);
+                                let display_level = (rms * 4.5).powf(0.75).clamp(0.0, 1.0);
+                                rms_bits.store(display_level.to_bits(), Ordering::Relaxed);
+
+                                let _ = audio_tx.try_send(samples);
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                })?;
+
+            Ok(Self {
+                child: Some(child),
+                stop_flag,
+            })
+        }
+    }
+
+    impl Drop for LinuxSystemLoopback {
+        fn drop(&mut self) {
+            self.stop_flag.store(true, Ordering::Relaxed);
+            if let Some(mut child) = self.child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+}
 
 /// 將本機影片或音訊檔案（.mp4 / .mov / .mp3 / .m4a / .wav 等）轉成 16kHz 單聲道 f32 PCM 供即時管線測試
 pub fn decode_media_file_to_16k_mono(path: &Path) -> Result<Vec<f32>> {

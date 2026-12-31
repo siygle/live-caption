@@ -315,6 +315,7 @@ pub struct EngineSnapshot {
     pub translator_label: String,
     pub asr_ready: bool,
     pub translator_ready: bool,
+    pub system_audio_supported: bool,
     pub selected_device: Option<String>,
     pub audio_level: f32,
     pub speech_detected: bool,

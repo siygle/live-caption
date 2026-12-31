@@ -1,5 +1,7 @@
 use crate::asr::EmbeddedAsrEngine;
-use crate::audio::{AudioCaptureHandle, decode_media_file_to_16k_mono, list_input_devices};
+use crate::audio::{
+    AudioCaptureHandle, decode_media_file_to_16k_mono, list_input_devices, system_audio_supported,
+};
 use crate::church::{apply_church_corrections, build_asr_hotwords};
 use crate::hardware::detect_hardware;
 use crate::models::ModelManager;
@@ -59,7 +61,7 @@ struct LlmJob {
 
 /// 整個即時語音辨識、內嵌翻譯與 Wi-Fi 廣播系統的核心協調器
 pub struct LivePipeline {
-    runtime: Runtime,
+    runtime: Option<Runtime>,
     models: ModelManager,
     state: Arc<SharedState>,
     server: Arc<Mutex<Option<CaptionBroadcastServer>>>,
@@ -127,13 +129,21 @@ impl LivePipeline {
         };
 
         Self {
-            runtime,
+            runtime: Some(runtime),
             models,
             state,
             server: Arc::new(Mutex::new(server)),
             audio_stop_tx: Mutex::new(None),
             worker_stop_flag: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    fn runtime_handle(&self) -> tokio::runtime::Handle {
+        self.runtime
+            .as_ref()
+            .expect("LivePipeline runtime active")
+            .handle()
+            .clone()
     }
 
     pub fn hardware_report(&self) -> HardwareReport {
@@ -155,7 +165,7 @@ impl LivePipeline {
     pub fn download_model(&self, pack_id: String) {
         let models = self.models.clone();
         let state = self.state.clone();
-        self.runtime.spawn(async move {
+        self.runtime_handle().spawn(async move {
             *state.status_text.write() = format!("正在下載開源模型：{pack_id}…");
             *state.last_error.write() = None;
             match models.download_pack(&pack_id).await {
@@ -233,7 +243,7 @@ impl LivePipeline {
             old.stop();
         }
         let srv = CaptionBroadcastServer::start(
-            self.runtime.handle(),
+            &self.runtime_handle(),
             port,
             self.state.captions.clone(),
             self.state.target_label.clone(),
@@ -307,15 +317,15 @@ impl LivePipeline {
 
         let state_for_broadcaster = state.clone();
         let server_for_broadcaster = self.server.clone();
-        self.runtime.spawn(async move {
+        self.runtime_handle().spawn(async move {
             while let Some(entry) = caption_rx.recv().await {
                 let srv_guard = server_for_broadcaster.lock();
                 upsert_and_broadcast(&state_for_broadcaster, srv_guard.as_ref(), entry);
             }
         });
 
-        // 獨立的 LLM 校正／翻譯執行緒（常駐 LlamaContext + System Prompt KV-Cache，與 ASR 並行運作）
-        let (llm_tx, llm_rx) = std::sync::mpsc::sync_channel::<LlmJob>(16);
+        // 獨立的 LLM 校正／翻譯執行緒（常駐 LlamaContext + KV-Cache；上限 3 筆佇列防純 CPU 積壓延遲雪崩）
+        let (llm_tx, llm_rx) = std::sync::mpsc::sync_channel::<LlmJob>(3);
         let llm_models = models.clone();
         let llm_state = state.clone();
         let llm_caption_tx = caption_tx.clone();
@@ -394,6 +404,7 @@ impl LivePipeline {
                                     &state_for_worker,
                                     &caption_tx,
                                     &llm_tx,
+                                    false,
                                 );
                             }
                         }
@@ -409,6 +420,7 @@ impl LivePipeline {
                         &state_for_worker,
                         &caption_tx,
                         &llm_tx,
+                        false,
                     );
                 }
 
@@ -448,7 +460,7 @@ impl LivePipeline {
         let (caption_tx, mut caption_rx) = mpsc::unbounded_channel::<CaptionEntry>();
         let state_for_broadcaster = self.state.clone();
         let server_for_broadcaster = self.server.clone();
-        self.runtime.spawn(async move {
+        self.runtime_handle().spawn(async move {
             while let Some(entry) = caption_rx.recv().await {
                 let srv_guard = server_for_broadcaster.lock();
                 upsert_and_broadcast(&state_for_broadcaster, srv_guard.as_ref(), entry);
@@ -534,13 +546,13 @@ impl LivePipeline {
                         if stop_flag.load(Ordering::Relaxed) {
                             break;
                         }
-                        dispatch_asr_segment(&seg, Some(&asr), &state, &caption_tx, &llm_tx);
+                        dispatch_asr_segment(&seg, Some(&asr), &state, &caption_tx, &llm_tx, true);
                     }
                 }
 
                 if !stop_flag.load(Ordering::Relaxed) {
                     for seg in segmenter.flush() {
-                        dispatch_asr_segment(&seg, Some(&asr), &state, &caption_tx, &llm_tx);
+                        dispatch_asr_segment(&seg, Some(&asr), &state, &caption_tx, &llm_tx, true);
                     }
                 }
 
@@ -639,6 +651,7 @@ impl LivePipeline {
             translator_label: translator_profile.label().to_string(),
             asr_ready,
             translator_ready,
+            system_audio_supported: system_audio_supported(),
             selected_device: self.state.selected_device.read().clone(),
             audio_level: f32::from_bits(self.state.audio_rms_bits.load(Ordering::Relaxed)),
             speech_detected: self.state.speech_detected.load(Ordering::Relaxed),
@@ -667,6 +680,10 @@ impl Drop for LivePipeline {
         self.stop();
         if let Some(mut srv) = self.server.lock().take() {
             srv.stop();
+        }
+        // 使用 shutdown_background 避免在非同步／測試上下文結束時 drop Runtime 發生 panic
+        if let Some(rt) = self.runtime.take() {
+            rt.shutdown_background();
         }
     }
 }
@@ -723,6 +740,7 @@ fn dispatch_asr_segment(
     state: &SharedState,
     caption_tx: &mpsc::UnboundedSender<CaptionEntry>,
     llm_tx: &std::sync::mpsc::SyncSender<LlmJob>,
+    allow_backpressure: bool,
 ) {
     let Some(asr_engine) = asr else {
         return;
@@ -776,17 +794,37 @@ fn dispatch_asr_segment(
     };
     let _ = caption_tx.send(draft_entry);
 
-    // 階段 2：送入背景 LLM 執行緒並行處理（不卡住下一句語音辨識）
+    // 階段 2：送入背景 LLM 執行緒並行處理
+    // - 即時收音（allow_backpressure = false）：採用非阻塞 try_send，純 CPU 滿載時不積壓長佇列、立刻回退為校正原語
+    // - 離線檔案測試（allow_backpressure = true）：使用阻塞 send 確保每一句都完整翻譯
     let job = LlmJob {
         id,
-        timestamp,
-        original: corrected_asr,
+        timestamp: timestamp.clone(),
+        original: corrected_asr.clone(),
         target,
         sermon,
-        asr_provider,
+        asr_provider: asr_provider.clone(),
         started,
     };
-    let _ = llm_tx.send(job);
+    let send_failed = if allow_backpressure {
+        llm_tx.send(job).is_err()
+    } else {
+        llm_tx.try_send(job).is_err()
+    };
+    if send_failed {
+        let fallback_entry = CaptionEntry {
+            id,
+            timestamp,
+            original: corrected_asr.clone(),
+            translated: corrected_asr,
+            target_language: target.code().to_string(),
+            target_label: target.label().to_string(),
+            latency_ms: asr_ms,
+            backend_note: format!("ASR: {asr_provider}（翻譯忙碌，已校正原語直出）"),
+            is_final: true,
+        };
+        let _ = caption_tx.send(fallback_entry);
+    }
 }
 
 /// 獨立 LLM 執行緒：常駐 `LlamaContext` 並重用 System Prompt KV-Cache，完成後原地更新字幕
