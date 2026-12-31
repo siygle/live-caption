@@ -1,9 +1,12 @@
 use crate::asr::{collapse_repetitions, has_meaningful_speech_content};
 use crate::church::{apply_church_corrections, build_sermon_prompt_addon};
+#[cfg(feature = "ai-engines")]
+use crate::hardware::compute_ai_threads;
 use crate::hardware::should_try_llm_gpu;
 use crate::models::ModelManager;
 use crate::types::{
-    ChurchProfile, ComputePreference, SermonSettings, TargetLanguage, TranslatorProfile,
+    ChurchProfile, ComputePreference, ResourceMode, SermonSettings, TargetLanguage,
+    TranslatorProfile,
 };
 use anyhow::{Result, anyhow};
 use std::collections::VecDeque;
@@ -125,17 +128,15 @@ impl EmbeddedTranslator {
         &self.model_name
     }
 
-    /// 建立可重用 KV-Cache 的常駐翻譯工作階段
-    pub fn start_session(&self) -> Result<TranslatorSession<'_>> {
+    /// 建立可重用 KV-Cache 的常駐翻譯工作階段（依系統資源模式配置 CPU 執行緒數）
+    pub fn start_session(&self, resource_mode: ResourceMode) -> Result<TranslatorSession<'_>> {
         #[cfg(feature = "ai-engines")]
         {
             use llama_cpp_2::context::params::LlamaContextParams;
             use llama_cpp_2::llama_batch::LlamaBatch;
             use std::num::NonZeroU32;
 
-            let threads = std::thread::available_parallelism()
-                .map(|n| (n.get() / 2).clamp(2, 8) as i32)
-                .unwrap_or(4);
+            let (_, _, threads) = compute_ai_threads(resource_mode);
 
             let ctx_params = LlamaContextParams::default()
                 .with_n_ctx(NonZeroU32::new(LLM_CTX_SIZE))
@@ -160,6 +161,7 @@ impl EmbeddedTranslator {
 
         #[cfg(not(feature = "ai-engines"))]
         {
+            let _ = resource_mode;
             Ok(TranslatorSession {
                 translator: self,
                 cached_prefix: None,
@@ -747,7 +749,9 @@ mod tests {
         let profile = models.default_translator_profile();
         let tr = EmbeddedTranslator::load(&models, profile, ComputePreference::Auto)
             .expect("expected local GGUF model to load");
-        let mut session = tr.start_session().expect("session init failed");
+        let mut session = tr
+            .start_session(ResourceMode::Friendly)
+            .expect("session init failed");
         let sermon = SermonSettings {
             profile: ChurchProfile::Presbyterian,
             sermon_context: "羅馬書 8:1-17".to_string(),

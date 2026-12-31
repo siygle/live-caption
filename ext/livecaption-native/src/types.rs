@@ -140,6 +140,39 @@ impl ComputePreference {
     }
 }
 
+/// 系統資源配額模式（控制 AI 執行緒數與作業系統排程優先權，避免影響同台電腦的簡報／OBS／瀏覽器）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResourceMode {
+    /// 背景友善模式（預設）：預留至少 2 顆核心給系統與其他 App，並調降 AI 推論執行緒優先權
+    Friendly,
+    /// 全速模式：盡可能使用多核心與標準優先權（適合專機字幕電腦）
+    MaxPerformance,
+}
+
+impl ResourceMode {
+    pub fn from_code(code: &str) -> Self {
+        match code.trim().to_ascii_lowercase().as_str() {
+            "max" | "max_performance" | "performance" | "full" => Self::MaxPerformance,
+            _ => Self::Friendly,
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Friendly => "friendly",
+            Self::MaxPerformance => "max_performance",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Friendly => "背景友善（留核給 PPT／OBS）",
+            Self::MaxPerformance => "全速模式（專機最高效能）",
+        }
+    }
+}
+
 /// 語音端點切句速度模式（控制 VAD 靜音停頓與單句最長秒數）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -328,11 +361,15 @@ pub struct EngineSnapshot {
     pub active_llm_backend: String,
     pub latency_mode: String,
     pub latency_label: String,
+    pub resource_mode: String,
+    pub resource_label: String,
     pub church_profile: String,
     pub church_label: String,
     pub sermon_context: String,
     pub custom_terms: String,
     pub models_dir: String,
+    pub captions_version: u64,
+    pub captions_unchanged: bool,
     pub captions: Vec<CaptionEntry>,
     pub total_captions: u64,
 }

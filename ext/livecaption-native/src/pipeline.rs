@@ -3,14 +3,14 @@ use crate::audio::{
     AudioCaptureHandle, decode_media_file_to_16k_mono, list_input_devices, system_audio_supported,
 };
 use crate::church::{apply_church_corrections, build_asr_hotwords};
-use crate::hardware::detect_hardware;
+use crate::hardware::{detect_hardware, lower_current_thread_priority};
 use crate::models::ModelManager;
 use crate::qr::encode_qr_matrix;
 use crate::server::{BroadcastEvent, CaptionBroadcastServer, list_lan_interfaces};
 use crate::translator::{EmbeddedTranslator, TranslatorSession};
 use crate::types::{
     AsrProfile, AudioDeviceInfo, CaptionEntry, ChurchProfile, ComputePreference, EngineSnapshot,
-    HardwareReport, LatencyMode, ModelStatus, NetworkInterfaceInfo, QrMatrixPayload,
+    HardwareReport, LatencyMode, ModelStatus, NetworkInterfaceInfo, QrMatrixPayload, ResourceMode,
     SermonSettings, TargetLanguage, TranslatorProfile,
 };
 use crate::vad::SpeechSegmenter;
@@ -32,6 +32,7 @@ struct SharedState {
     speech_detected: AtomicBool,
     audio_rms_bits: Arc<AtomicU32>,
     next_caption_id: AtomicU64,
+    captions_version: AtomicU64,
     status_text: RwLock<String>,
     last_error: RwLock<Option<String>>,
     target_language: RwLock<TargetLanguage>,
@@ -40,6 +41,7 @@ struct SharedState {
     translator_profile: RwLock<TranslatorProfile>,
     compute_pref: RwLock<ComputePreference>,
     latency_mode: RwLock<LatencyMode>,
+    resource_mode: RwLock<ResourceMode>,
     sermon_settings: RwLock<SermonSettings>,
     selected_device: RwLock<Option<String>>,
     selected_ip: RwLock<String>,
@@ -71,7 +73,9 @@ pub struct LivePipeline {
 
 impl LivePipeline {
     pub fn new() -> Self {
+        // 區網 WebSocket 廣播與模型下載僅需 2 條非同步背景執行緒，避免多核機開滿閒置執行緒浪費記憶體
         let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
             .enable_all()
             .thread_name("livecaption-rt")
             .build()
@@ -98,6 +102,7 @@ impl LivePipeline {
             speech_detected: AtomicBool::new(false),
             audio_rms_bits: Arc::new(AtomicU32::new(0.0f32.to_bits())),
             next_caption_id: AtomicU64::new(1),
+            captions_version: AtomicU64::new(1),
             status_text: RwLock::new("待命中（掃描右側 QR Code 即可先開啟觀眾端畫面）".to_string()),
             last_error: RwLock::new(None),
             target_language: RwLock::new(TargetLanguage::Mandarin),
@@ -106,6 +111,7 @@ impl LivePipeline {
             translator_profile: RwLock::new(default_translator),
             compute_pref: RwLock::new(ComputePreference::Auto),
             latency_mode: RwLock::new(LatencyMode::LowLatency),
+            resource_mode: RwLock::new(ResourceMode::Friendly),
             sermon_settings: RwLock::new(SermonSettings::default()),
             selected_device: RwLock::new(default_device),
             selected_ip: RwLock::new(default_ip),
@@ -225,6 +231,10 @@ impl LivePipeline {
         *self.state.latency_mode.write() = LatencyMode::from_code(code);
     }
 
+    pub fn set_resource_mode(&self, code: &str) {
+        *self.state.resource_mode.write() = ResourceMode::from_code(code);
+    }
+
     pub fn set_church_profile(&self, code: &str) {
         self.state.sermon_settings.write().profile = ChurchProfile::from_code(code);
     }
@@ -340,6 +350,11 @@ impl LivePipeline {
         std::thread::Builder::new()
             .name("livecaption-asr".to_string())
             .spawn(move || {
+                let resource_mode = *state_for_worker.resource_mode.read();
+                if resource_mode == ResourceMode::Friendly {
+                    lower_current_thread_priority();
+                }
+
                 let pref = *state_for_worker.compute_pref.read();
                 let profile = *state_for_worker.asr_profile.read();
                 let latency_mode = *state_for_worker.latency_mode.read();
@@ -348,7 +363,13 @@ impl LivePipeline {
 
                 let mut segmenter = SpeechSegmenter::new(&models.silero_vad_path(), latency_mode);
 
-                let mut asr = match EmbeddedAsrEngine::load(&models, profile, pref, init_hotwords) {
+                let mut asr = match EmbeddedAsrEngine::load(
+                    &models,
+                    profile,
+                    pref,
+                    resource_mode,
+                    init_hotwords,
+                ) {
                     Ok(engine) => {
                         *state_for_worker.active_asr_provider.write() =
                             engine.active_provider().to_string();
@@ -489,6 +510,11 @@ impl LivePipeline {
                     "載入模型中，準備測試檔案：{file_name}（{duration_sec:.1} 秒）…"
                 );
 
+                let resource_mode = *state.resource_mode.read();
+                if resource_mode == ResourceMode::Friendly {
+                    lower_current_thread_priority();
+                }
+
                 let pref = *state.compute_pref.read();
                 let profile = *state.asr_profile.read();
                 let latency_mode = *state.latency_mode.read();
@@ -497,7 +523,13 @@ impl LivePipeline {
 
                 let mut segmenter = SpeechSegmenter::new(&models.silero_vad_path(), latency_mode);
 
-                let asr = match EmbeddedAsrEngine::load(&models, profile, pref, init_hotwords) {
+                let asr = match EmbeddedAsrEngine::load(
+                    &models,
+                    profile,
+                    pref,
+                    resource_mode,
+                    init_hotwords,
+                ) {
                     Ok(engine) => {
                         *state.active_asr_provider.write() =
                             engine.active_provider().to_string();
@@ -595,6 +627,7 @@ impl LivePipeline {
 
     pub fn clear_captions(&self) {
         self.state.captions.write().clear();
+        self.state.captions_version.fetch_add(1, Ordering::Relaxed);
         if let Some(srv) = self.server.lock().as_ref() {
             srv.broadcast(&BroadcastEvent::Clear);
         }
@@ -620,6 +653,11 @@ impl LivePipeline {
     }
 
     pub fn snapshot(&self) -> EngineSnapshot {
+        self.snapshot_since(None)
+    }
+
+    /// 增量快照：當 `last_captions_version` 等於目前字幕版本號時省略完整字幕陣列序列化（降 99% 輪詢開銷）
+    pub fn snapshot_since(&self, last_captions_version: Option<u64>) -> EngineSnapshot {
         let srv_guard = self.server.lock();
         let (server_running, server_port, audience_count) = match srv_guard.as_ref() {
             Some(s) => (s.is_running(), s.port(), s.audience_count()),
@@ -631,10 +669,17 @@ impl LivePipeline {
         let asr_profile = *self.state.asr_profile.read();
         let translator_profile = *self.state.translator_profile.read();
         let latency_mode = *self.state.latency_mode.read();
+        let resource_mode = *self.state.resource_mode.read();
         let sermon = self.state.sermon_settings.read().clone();
         let asr_ready = self.models.is_asr_installed(asr_profile);
         let translator_ready = self.models.find_translator_gguf(translator_profile).is_some();
-        let captions: Vec<CaptionEntry> = self.state.captions.read().iter().cloned().collect();
+        let captions_version = self.state.captions_version.load(Ordering::Relaxed);
+        let captions_unchanged = last_captions_version == Some(captions_version);
+        let captions: Vec<CaptionEntry> = if captions_unchanged {
+            Vec::new()
+        } else {
+            self.state.captions.read().iter().cloned().collect()
+        };
         let total = self
             .state
             .next_caption_id
@@ -666,11 +711,15 @@ impl LivePipeline {
             active_llm_backend: self.state.active_llm_backend.read().clone(),
             latency_mode: latency_mode.code().to_string(),
             latency_label: latency_mode.label().to_string(),
+            resource_mode: resource_mode.code().to_string(),
+            resource_label: resource_mode.label().to_string(),
             church_profile: sermon.profile.code().to_string(),
             church_label: sermon.profile.label().to_string(),
             sermon_context: sermon.sermon_context,
             custom_terms: sermon.custom_terms,
             models_dir: self.models.root_dir().to_string_lossy().into_owned(),
+            captions_version,
+            captions_unchanged,
             captions,
             total_captions: total,
         }
@@ -707,6 +756,7 @@ fn upsert_and_broadcast(
             guard.push_back(entry.clone());
         }
     }
+    state.captions_version.fetch_add(1, Ordering::Relaxed);
     if let Some(srv) = server {
         srv.broadcast(&BroadcastEvent::Caption { entry });
     }
@@ -729,7 +779,9 @@ fn refresh_asr_hotwords_if_needed(
     }
     let profile = engine.profile();
     let pref = *state.compute_pref.read();
-    if let Ok(reloaded) = EmbeddedAsrEngine::load(models, profile, pref, desired_hw) {
+    let resource_mode = *state.resource_mode.read();
+    if let Ok(reloaded) = EmbeddedAsrEngine::load(models, profile, pref, resource_mode, desired_hw)
+    {
         *state.active_asr_provider.write() = reloaded.active_provider().to_string();
         *asr = Some(reloaded);
     }
@@ -836,6 +888,10 @@ fn run_llm_worker(
     state: Arc<SharedState>,
     caption_tx: mpsc::UnboundedSender<CaptionEntry>,
 ) {
+    if *state.resource_mode.read() == ResourceMode::Friendly {
+        lower_current_thread_priority();
+    }
+
     let mut loaded: Option<(TranslatorProfile, ComputePreference, EmbeddedTranslator)> = None;
 
     // 若一開始就非純辨識模式，先預載翻譯模型（避免第一句額外花時間載入 GGUF）；
@@ -909,7 +965,8 @@ fn run_llm_worker(
         }
 
         let (_, _, translator) = loaded.as_ref().expect("translator just loaded");
-        let mut session = match translator.start_session() {
+        let session_resource_mode = *state.resource_mode.read();
+        let mut session = match translator.start_session(session_resource_mode) {
             Ok(s) => s,
             Err(err) => {
                 *state.last_error.write() = Some(format!("翻譯工作階段初始化失敗：{err}"));
@@ -934,7 +991,8 @@ fn run_llm_worker(
 
             let now_pref = *state.compute_pref.read();
             let now_prof = *state.translator_profile.read();
-            if now_prof != tr_profile || now_pref != pref {
+            let now_res = *state.resource_mode.read();
+            if now_prof != tr_profile || now_pref != pref || now_res != session_resource_mode {
                 pending_job = Some(job);
                 break;
             }

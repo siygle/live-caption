@@ -43,6 +43,12 @@ impl LiveCaptionEngine {
         serde_json::to_string(&self.pipeline.snapshot()).unwrap_or_else(|_| "{}".to_string())
     }
 
+    /// 增量狀態快照：若 `last_captions_version` 與目前字幕版本相同，省略歷史字幕陣列以大幅節省輪詢 CPU 開銷
+    pub fn get_snapshot_since_json(&self, last_captions_version: u32) -> String {
+        serde_json::to_string(&self.pipeline.snapshot_since(Some(last_captions_version as u64)))
+            .unwrap_or_else(|_| "{}".to_string())
+    }
+
     /// 取得系統硬體環境與自動偵測到的 GPU/CPU 加速後端報告（JSON）
     pub fn get_hardware_report_json(&self) -> String {
         serde_json::to_string(&self.pipeline.hardware_report())
@@ -106,6 +112,11 @@ impl LiveCaptionEngine {
     /// 切換語音切句延遲模式：`"low_latency"`（5秒低延遲，預設）或 `"accurate"`（10秒長句精準）
     pub fn set_latency_mode(&self, code: String) {
         self.pipeline.set_latency_mode(&code);
+    }
+
+    /// 切換系統資源配額：`"friendly"`（背景友善，預留核心與降優先權，預設）或 `"max_performance"`（全速模式）
+    pub fn set_resource_mode(&self, code: String) {
+        self.pipeline.set_resource_mode(&code);
     }
 
     /// 切換基督教講道用語校正模式：`"general"`（一般）、`"presbyterian"`（長老教會）、`"mandarin_church"`（國語教會）

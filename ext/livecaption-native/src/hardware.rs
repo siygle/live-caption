@@ -1,6 +1,74 @@
-use crate::types::{ComputePreference, HardwareReport};
+use crate::types::{ComputePreference, HardwareReport, ResourceMode};
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 use std::path::Path;
+
+/// 依系統資源模式計算 ASR 與內嵌 LLM 的安全執行緒數：
+/// - `Friendly`（預設）：至少預留 2 顆核心給作業系統與其他前景 App（PPT／OBS／Chrome），避免整機卡頓
+/// - `MaxPerformance`：專機全速模式
+pub fn compute_ai_threads(mode: ResourceMode) -> (i32, i32, i32) {
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    compute_ai_threads_for_cores(cores, mode)
+}
+
+/// 回傳 `(whisper_threads, qwen_asr_threads, llm_threads)`
+pub fn compute_ai_threads_for_cores(cores: usize, mode: ResourceMode) -> (i32, i32, i32) {
+    match mode {
+        ResourceMode::Friendly => {
+            let budget = cores.saturating_sub(2).max(2);
+            let whisper = ((budget * 2) / 3).clamp(2, 6) as i32;
+            let qwen_asr = (budget / 2).clamp(2, 4) as i32;
+            let llm = (budget / 2).clamp(2, 4) as i32;
+            (whisper, qwen_asr, llm)
+        }
+        ResourceMode::MaxPerformance => {
+            let whisper = ((cores * 3) / 4).clamp(2, 8) as i32;
+            let qwen_asr = (cores / 2).clamp(2, 6) as i32;
+            let llm = (cores / 2).clamp(2, 8) as i32;
+            (whisper, qwen_asr, llm)
+        }
+    }
+}
+
+/// 調降目前 AI 推論執行緒的作業系統排程優先權，讓前景簡報／OBS／瀏覽器永遠優先取得 CPU，
+/// 系統閒置時仍可跑滿配額速度（零外部依賴，跨 Windows / macOS / Linux）。
+pub fn lower_current_thread_priority() {
+    #[cfg(target_os = "windows")]
+    {
+        unsafe extern "system" {
+            fn GetCurrentThread() -> *mut std::ffi::c_void;
+            fn SetThreadPriority(h_thread: *mut std::ffi::c_void, n_priority: i32) -> i32;
+        }
+        const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+        }
+        const QOS_CLASS_UTILITY: u32 = 0x11;
+        unsafe {
+            let _ = pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        unsafe extern "C" {
+            fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+        }
+        const PRIO_PROCESS: i32 = 0;
+        unsafe {
+            // Linux 上 setpriority(PRIO_PROCESS, 0, +5) 僅調整呼叫執行緒（TID）的 nice 值，不影響 UI／收音執行緒
+            let _ = setpriority(PRIO_PROCESS, 0, 5);
+        }
+    }
+}
 
 /// 自動偵測系統硬體環境（支援 Windows CUDA / Vulkan / DirectML / CPU 與 macOS Metal / CoreML / CPU）
 pub fn detect_hardware(pref: ComputePreference) -> HardwareReport {
@@ -255,5 +323,22 @@ mod tests {
         let report = detect_hardware(ComputePreference::CpuOnly);
         assert_eq!(report.asr_provider, "cpu");
         assert!(!should_try_llm_gpu(ComputePreference::CpuOnly));
+    }
+
+    #[test]
+    fn friendly_resource_mode_reserves_cores_for_other_apps() {
+        // 8 核機：友善模式下 Qwen3-ASR (3) + LLM (3) = 6 核，保留 2 核給 OBS/PPT/系統
+        let (whisper_f, qwen_f, llm_f) = compute_ai_threads_for_cores(8, ResourceMode::Friendly);
+        assert_eq!(whisper_f, 4);
+        assert_eq!(qwen_f, 3);
+        assert_eq!(llm_f, 3);
+        assert!(qwen_f + llm_f <= 6);
+
+        // 全速模式則開放較高併發
+        let (whisper_m, qwen_m, llm_m) =
+            compute_ai_threads_for_cores(8, ResourceMode::MaxPerformance);
+        assert_eq!(whisper_m, 6);
+        assert_eq!(qwen_m, 4);
+        assert_eq!(llm_m, 4);
     }
 }

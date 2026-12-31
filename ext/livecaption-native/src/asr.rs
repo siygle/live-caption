@@ -1,8 +1,10 @@
 use crate::hardware::asr_provider_candidates;
 #[cfg(feature = "ai-engines")]
+use crate::hardware::compute_ai_threads;
+#[cfg(feature = "ai-engines")]
 use crate::models::AsrModelFiles;
 use crate::models::ModelManager;
-use crate::types::{AsrProfile, ComputePreference};
+use crate::types::{AsrProfile, ComputePreference, ResourceMode};
 use anyhow::{Result, anyhow};
 use zhconv::{Variant, zhconv};
 
@@ -21,6 +23,7 @@ impl EmbeddedAsrEngine {
         models: &ModelManager,
         profile: AsrProfile,
         pref: ComputePreference,
+        resource_mode: ResourceMode,
         hotwords: Option<String>,
     ) -> Result<Self> {
         let files = models.asr_files(profile);
@@ -38,14 +41,10 @@ impl EmbeddedAsrEngine {
 
         #[cfg(feature = "ai-engines")]
         {
-            // Whisper/Breeze 運算遠重於翻譯 LLM（實測 8 核機只用到 ~450% CPU），配置 3/4 核心提速；
-            // Qwen3-ASR 較輕量，配置 1/2 核心避免與純 CPU LLM 搶核。
-            let cores = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4);
+            let (whisper_threads, qwen_threads, _) = compute_ai_threads(resource_mode);
             let threads = match &files {
-                AsrModelFiles::Whisper { .. } => ((cores * 3) / 4).clamp(2, 8) as i32,
-                AsrModelFiles::Qwen3Asr { .. } => (cores / 2).clamp(2, 6) as i32,
+                AsrModelFiles::Whisper { .. } => whisper_threads,
+                AsrModelFiles::Qwen3Asr { .. } => qwen_threads,
             };
 
             let candidates = asr_provider_candidates(pref);
@@ -126,7 +125,7 @@ impl EmbeddedAsrEngine {
 
         #[cfg(not(feature = "ai-engines"))]
         {
-            let _ = (pref, asr_provider_candidates(pref), normalized_hotwords);
+            let _ = (pref, resource_mode, asr_provider_candidates(pref), normalized_hotwords);
             Err(anyhow!(
                 "目前建置未啟用 `ai-engines` feature，無法載入本地 ASR 模型（請使用預設 features 重新編譯）。"
             ))

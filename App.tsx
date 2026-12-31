@@ -30,6 +30,7 @@ import {
   type ModelStatus,
   type NetworkInterfaceInfo,
   type QrMatrixPayload,
+  type ResourceModeCode,
   type TargetLanguageCode,
   type TranslatorProfileCode,
   safeParseJson,
@@ -63,11 +64,15 @@ const DEFAULT_SNAPSHOT: EngineSnapshot = {
   active_llm_backend: "auto",
   latency_mode: "low_latency",
   latency_label: "低延遲即時（5秒切句）",
+  resource_mode: "friendly",
+  resource_label: "背景友善（留核給 PPT／OBS）",
   church_profile: "general",
   church_label: "一般日常模式",
   sermon_context: "",
   custom_terms: "",
   models_dir: "",
+  captions_version: 0,
+  captions_unchanged: false,
   captions: [],
   total_captions: 0,
 };
@@ -87,9 +92,9 @@ const TARGET_OPTIONS: readonly { code: TargetLanguageCode; title: string; desc: 
 function App() {
   const initialRaw = engine.getSnapshotJson();
   let lastRawSnapshot = initialRaw;
-  const snapshot = signal<EngineSnapshot>(
-    safeParseJson(initialRaw, DEFAULT_SNAPSHOT),
-  );
+  const initialSnap = safeParseJson(initialRaw, DEFAULT_SNAPSHOT);
+  let lastCaptionsVersion = initialSnap.captions_version ?? 0;
+  const snapshot = signal<EngineSnapshot>(initialSnap);
   const devices = signal<AudioDeviceInfo[]>(
     safeParseJson(engine.listAudioDevicesJson(), []),
   );
@@ -157,13 +162,18 @@ function App() {
   };
 
   const refreshLive = () => {
-    const raw = engine.getSnapshotJson();
+    const raw = engine.getSnapshotSinceJson(lastCaptionsVersion);
     if (raw !== lastRawSnapshot) {
       lastRawSnapshot = raw;
+      const prev = snapshot();
       const next = safeParseJson(raw, DEFAULT_SNAPSHOT);
-      const prevUrl = snapshot().join_url;
+      if (next.captions_unchanged) {
+        next.captions = prev.captions;
+      } else {
+        lastCaptionsVersion = next.captions_version ?? lastCaptionsVersion;
+      }
       snapshot.set(next);
-      if (next.join_url !== prevUrl) {
+      if (next.join_url !== prev.join_url) {
         qrMatrix.set(safeParseJson(engine.getQrMatrixJson(), null));
       }
     }
@@ -176,7 +186,7 @@ function App() {
     () => snapshot().running || models().some((m) => m.downloading),
   );
   effect(() => {
-    const intervalMs = isBusy() ? 120 : 1500;
+    const intervalMs = isBusy() ? 180 : 1500;
     const timer = setInterval(refreshLive, intervalMs);
     cleanup(() => clearInterval(timer));
   });
@@ -247,6 +257,16 @@ function App() {
       code === "low_latency"
         ? "已切換為低延遲即時切句（5 秒上限，反應最快）"
         : "已切換為長句精準切句（10 秒上限，語意更完整）",
+    );
+    refreshLive();
+  };
+
+  const switchResourceMode = (code: ResourceModeCode) => {
+    engine.setResourceMode(code);
+    showToast(
+      code === "friendly"
+        ? "已切換為背景友善模式（預留核心＋降優先權，不卡 PPT／OBS）"
+        : "已切換為全速模式（最高推論效能，建議專機使用）",
     );
     refreshLive();
   };
@@ -1149,7 +1169,33 @@ function App() {
                 </View>
 
                 <Text class="text-muted-foreground" style={{ fontSize: 11, fontWeight: "600", marginTop: 2 }}>
-                  4. 運算後端
+                  4. 系統資源配額（保護 PPT／OBS／瀏覽器流暢）
+                </Text>
+                <View style={{ flexDirection: "row", gap: 6 }}>
+                  <InteractiveButton
+                    variant="chip"
+                    selected={snapshot().resource_mode === "friendly"}
+                    style={{ flex: 1, alignItems: "center" }}
+                    onPress={() => switchResourceMode("friendly")}
+                  >
+                    <Text style={{ color: "#f8fafc", fontSize: 11, fontWeight: "700" }}>
+                      背景友善（留核）
+                    </Text>
+                  </InteractiveButton>
+                  <InteractiveButton
+                    variant="chip"
+                    selected={snapshot().resource_mode === "max_performance"}
+                    style={{ flex: 1, alignItems: "center" }}
+                    onPress={() => switchResourceMode("max_performance")}
+                  >
+                    <Text style={{ color: "#f8fafc", fontSize: 11, fontWeight: "700" }}>
+                      全速模式
+                    </Text>
+                  </InteractiveButton>
+                </View>
+
+                <Text class="text-muted-foreground" style={{ fontSize: 11, fontWeight: "600", marginTop: 2 }}>
+                  5. 運算後端
                 </Text>
                 <View style={{ flexDirection: "row", gap: 6 }}>
                   <InteractiveButton

@@ -3,6 +3,7 @@ export type AsrProfileCode = "breeze26" | "qwen3_asr_06b" | "qwen3_asr_17b" | "b
 export type TranslatorProfileCode = "qwen3b" | "qwen1.5b";
 export type ComputePreferenceCode = "auto" | "cpu";
 export type LatencyModeCode = "low_latency" | "accurate";
+export type ResourceModeCode = "friendly" | "max_performance";
 export type ChurchProfileCode = "general" | "presbyterian" | "mandarin_church";
 
 export interface CaptionEntry {
@@ -84,11 +85,15 @@ export interface EngineSnapshot {
   active_llm_backend: string;
   latency_mode: LatencyModeCode;
   latency_label: string;
+  resource_mode: ResourceModeCode;
+  resource_label: string;
   church_profile: ChurchProfileCode;
   church_label: string;
   sermon_context: string;
   custom_terms: string;
   models_dir: string;
+  captions_version: number;
+  captions_unchanged: boolean;
   captions: CaptionEntry[];
   total_captions: number;
 }
