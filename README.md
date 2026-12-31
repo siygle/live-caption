@@ -80,14 +80,15 @@
    curl -fsSL https://nsh.dev/install.sh | sh
    nsh --version
    ```
-3. **`sherpa-onnx` Linux 共享函式庫說明**：
-   - `ext/livecaption-native/build.rs` 已自動寫入 `-Wl,-rpath,$ORIGIN` 並會自動偵測 `sherpa-onnx-prebuilt` 快取與 `SHERPA_ONNX_LIB_DIR`。
+3. **`sherpa-onnx` Linux 共享函式庫與 `$ORIGIN` rpath 說明**：
+   - 專案已於 `.cargo/config.toml`（與 `ext/livecaption-native/.cargo/config.toml`）統一設定 Linux 目標的 `-C link-arg=-Wl,-rpath,$ORIGIN`，所有下游執行檔（`nsh describe`、打包成品 `LiveCaption`、本機測試與 benchmark）都會自動帶入 `RUNPATH [$ORIGIN]`。
+   - `ext/livecaption-native/build.rs` 會於建置時自動將 `SHERPA_ONNX_LIB_DIR`（或自動下載的 `sherpa-onnx-prebuilt`）中的 `libsherpa-onnx*.so*` 與 `libonnxruntime*.so*` 複製到對應 profile 輸出目錄（如 `target/describe/`、`target/debug/`、`target/release/`），不須手動設定 `LD_LIBRARY_PATH` 即可執行 `nsh check`、`cargo test` 與 `nsh package --target linux`。
    - 若環境無法自動下載或欲共用固定目錄，可手動預載 `sherpa-onnx-v2.0.4-linux-x64-shared-lib.tar.bz2` 並設定：
      ```bash
      export SHERPA_ONNX_LIB_DIR=/path/to/sherpa-onnx-v2.0.4-linux-x64-shared-lib/lib
-     export LD_LIBRARY_PATH="$SHERPA_ONNX_LIB_DIR:${LD_LIBRARY_PATH:-}"
      ```
-   - 打包 Linux 發行檔時，請使用 **`nsh package --target linux`**（不要使用 `--target gpui`），並將 `libsherpa-onnx*.so*` 與 `libonnxruntime*.so*` 複製至打包後的執行檔同層目錄（`$ORIGIN`）。
+   - 打包 Linux 發行檔時，請使用 **`nsh package --target linux`**（不要使用 `--target gpui`），並將 `libsherpa-onnx*.so*` 與 `libonnxruntime*.so*` 複製至打包後的 `LiveCaption` 執行檔同層目錄即可直接啟動（無須 `LD_LIBRARY_PATH`）。
+   - 亦支援直接將 `.wav` / `.mp4` / `.mp3` 檔案**拖放至主視窗**開始辨識測試。
 
 ---
 

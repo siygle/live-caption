@@ -292,6 +292,20 @@ function App() {
     }
   };
 
+  const importPathDirect = (pickedPath: string) => {
+    const cleanPath = pickedPath.startsWith("file://")
+      ? decodeURIComponent(pickedPath.replace(/^file:\/\//, ""))
+      : pickedPath;
+    if (!cleanPath) return;
+    const err = engine.analyzeMediaFile(cleanPath);
+    if (err) {
+      showToast(`檔案測試失敗：${err}`);
+    } else {
+      showToast("已匯入媒體檔，正在即時辨識與翻譯…");
+    }
+    refreshLive();
+  };
+
   const importVideoOrAudioFile = () => {
     void FileDialog.openFile({
       title: "選擇要測試辨識與翻譯的影片或音訊檔案",
@@ -305,13 +319,7 @@ function App() {
     })
       .then((pickedPath) => {
         if (!pickedPath) return;
-        const err = engine.analyzeMediaFile(pickedPath);
-        if (err) {
-          showToast(`檔案測試失敗：${err}`);
-        } else {
-          showToast("已匯入媒體檔，正在即時辨識與翻譯…");
-        }
-        refreshLive();
+        importPathDirect(pickedPath);
       })
       .catch((err) => {
         showToast(`開啟檔案視窗失敗：${String(err)}`);
@@ -368,6 +376,12 @@ function App() {
   return (
     <View
       class="bg-background"
+      onFileDrop={(e) => {
+        const firstUri = e.uris[0];
+        if (firstUri) {
+          importPathDirect(firstUri);
+        }
+      }}
       style={{
         flex: 1,
         padding: 16,

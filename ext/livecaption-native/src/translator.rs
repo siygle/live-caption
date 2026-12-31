@@ -1,4 +1,4 @@
-use crate::asr::collapse_repetitions;
+use crate::asr::{collapse_repetitions, has_meaningful_speech_content};
 use crate::church::{apply_church_corrections, build_sermon_prompt_addon};
 use crate::hardware::should_try_llm_gpu;
 use crate::models::ModelManager;
@@ -13,7 +13,8 @@ use zhconv::{Variant, zhconv};
 const LLM_CTX_SIZE: u32 = 1536;
 #[cfg(feature = "ai-engines")]
 const LLM_BATCH_CHUNK: usize = 512;
-const LLM_MAX_NEW_TOKENS: usize = 128;
+#[cfg(feature = "ai-engines")]
+const LLM_MAX_NEW_TOKENS_CAP: usize = 128;
 
 /// 零外部依賴的內嵌即時翻譯引擎（直接在 Rust 進程內連結 llama.cpp，不需安裝 Ollama 或外部伺服器）
 pub struct EmbeddedTranslator {
@@ -51,7 +52,7 @@ impl EmbeddedTranslator {
                 "尚未下載內嵌翻譯模型（GGUF），請在「模型管理」一鍵下載 Qwen2.5-3B 或 1.5B，或暫時切換為「純辨識」模式。"
             )
         })?;
-        let model_name = model_path
+        let _model_name = model_path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("GGUF")
@@ -80,8 +81,8 @@ impl EmbeddedTranslator {
                         return Ok(Self {
                             backend,
                             model,
-                            active_backend: format!("{backend_label} · {model_name}"),
-                            model_name,
+                            active_backend: format!("{backend_label} · {_model_name}"),
+                            model_name: _model_name,
                         });
                     }
                     Err(err) => {
@@ -101,8 +102,8 @@ impl EmbeddedTranslator {
             Ok(Self {
                 backend,
                 model,
-                active_backend: format!("CPU (embedded llama.cpp) · {model_name}"),
-                model_name,
+                active_backend: format!("CPU (embedded llama.cpp) · {_model_name}"),
+                model_name: _model_name,
             })
         }
 
@@ -153,7 +154,7 @@ impl EmbeddedTranslator {
                 batch: LlamaBatch::new(LLM_BATCH_CHUNK, 1),
                 cached_prefix: None,
                 cached_prefix_len: 0,
-                recent_context: VecDeque::with_capacity(3),
+                recent_context: VecDeque::with_capacity(2),
             })
         }
 
@@ -163,7 +164,7 @@ impl EmbeddedTranslator {
                 translator: self,
                 cached_prefix: None,
                 cached_prefix_len: 0,
-                recent_context: VecDeque::with_capacity(3),
+                recent_context: VecDeque::with_capacity(2),
             })
         }
     }
@@ -193,7 +194,10 @@ impl<'a> TranslatorSession<'a> {
         sermon: &SermonSettings,
     ) -> Result<String> {
         let cleaned = source_text.trim();
-        if cleaned.is_empty() || target == TargetLanguage::Passthrough {
+        if !has_meaningful_speech_content(cleaned) {
+            return Ok(String::new());
+        }
+        if target == TargetLanguage::Passthrough {
             return Ok(apply_church_corrections(cleaned, sermon));
         }
 
@@ -257,7 +261,7 @@ impl<'a> TranslatorSession<'a> {
 
         let vocab = self.translator.model.vocab();
         let prefix_tokens = vocab.tokenize(prefix.as_bytes(), true, true);
-        let max_prefix = (LLM_CTX_SIZE as usize).saturating_sub(LLM_MAX_NEW_TOKENS + 256);
+        let max_prefix = (LLM_CTX_SIZE as usize).saturating_sub(LLM_MAX_NEW_TOKENS_CAP + 256);
         let capped = if prefix_tokens.len() > max_prefix {
             &prefix_tokens[..max_prefix]
         } else {
@@ -287,12 +291,14 @@ impl<'a> TranslatorSession<'a> {
             }
         }
 
-        // 2) 組合動態後半段（近期 2 句上下文 + 當前輸入），並確保不超過 n_ctx
+        // 2) 組合動態後半段（僅保留前 1 句上下文以減半純 CPU prefill 負擔）
         let vocab = self.translator.model.vocab();
         let mut suffix = build_chatml_suffix(source_text, &self.recent_context);
         let mut suffix_tokens = vocab.tokenize(suffix.as_bytes(), false, true);
 
-        let max_prompt_tokens = (LLM_CTX_SIZE as usize).saturating_sub(LLM_MAX_NEW_TOKENS + 8);
+        // 依輸入長度動態限制生成 token 上限，防止小模型在短句上廢話拖慢 CPU 延遲
+        let max_new_tokens = (source_text.chars().count() * 2 + 24).clamp(32, LLM_MAX_NEW_TOKENS_CAP);
+        let max_prompt_tokens = (LLM_CTX_SIZE as usize).saturating_sub(max_new_tokens + 8);
         while self.cached_prefix_len + suffix_tokens.len() > max_prompt_tokens
             && !self.recent_context.is_empty()
         {
@@ -320,7 +326,7 @@ impl<'a> TranslatorSession<'a> {
         let mut n_cur = (self.cached_prefix_len + suffix_tokens.len()) as i32;
         let mut out_bytes: Vec<u8> = Vec::with_capacity(256);
 
-        for _ in 0..LLM_MAX_NEW_TOKENS {
+        for _ in 0..max_new_tokens {
             let token = sampler.sample(&self.ctx, self.batch.n_tokens() - 1);
             if vocab.is_eog(token) {
                 break;
@@ -328,7 +334,12 @@ impl<'a> TranslatorSession<'a> {
 
             vocab.detokenize_into(&[token], &mut out_bytes, true, false);
             if out_bytes.ends_with(b"\n") && out_bytes.len() > 2 {
-                break;
+                // 若第一行是 LLM 前言（例如「以下是校正後的文字：」），先放行讓它把下一行正文吐完
+                let preview = String::from_utf8_lossy(&out_bytes);
+                let first_line = preview.lines().next().unwrap_or("").trim();
+                if !is_llm_meta_preamble(first_line) || preview.lines().count() >= 2 {
+                    break;
+                }
             }
 
             if n_cur as usize + 1 >= LLM_CTX_SIZE as usize {
@@ -349,8 +360,10 @@ impl<'a> TranslatorSession<'a> {
         Ok(String::from_utf8_lossy(&out_bytes).into_owned())
     }
 
+    #[allow(dead_code)]
     fn push_context(&mut self, src: String, dst: String) {
-        if self.recent_context.len() >= 2 {
+        // 僅保留前 1 句對話上下文，兼顧人稱連貫並將純 CPU 逐句未快取 prefill 減半
+        while self.recent_context.len() >= 1 {
             self.recent_context.pop_front();
         }
         self.recent_context.push_back((src, dst));
@@ -385,20 +398,16 @@ fn default_gpu_backend_label() -> &'static str {
     }
 }
 
-/// 組合固定可快取的前綴（System Prompt + 講道設定 + Few-Shot 範例）
+/// 組合固定可快取的前綴（System Prompt + 精簡講道設定 + Few-Shot 範例）
 pub fn build_chatml_prefix(target: TargetLanguage, sermon: &SermonSettings) -> String {
     let base_system = match target {
         TargetLanguage::Mandarin => {
-            "你是台灣現場即時口譯與字幕校對專家。輸入為華語或台語華語夾雜的語音辨識文字。\
-             【最小幅度校正原則】：若輸入已經是華語，只修正明顯同音錯字與標點，盡量保持原詞原句，絕對不可任意改寫、增刪原意或替換專有名詞；若輸入包含台語，再忠實譯為自然流暢的台灣繁體中文（不可使用簡體字）。\
-             嚴格規則：只輸出校正／翻譯後的繁體中文單行字幕，絕對不要加引號、解釋、註解或前綴。"
+            "你是台灣即時字幕校對口譯。最小幅度校正原則：若輸入已是華語，僅修明顯同音錯字與標點、不改寫原句；含台語則忠實譯為台灣繁體中文。只輸出單行字幕，嚴禁任何前言、解釋或引號。"
         }
         TargetLanguage::Taigi => {
-            "你是台灣台語現場即時字幕專家。輸入為華語或台語華語夾雜的語音辨識文字。\
-             請將內容忠實轉譯為道地的台灣台語，並一律使用教育部推薦台語漢字書寫（例如：逐家、今仔日、毋是、啥物、遮爾、佗位、按呢、敢有、足歡喜），不可增刪或扭曲原意。\
-             嚴格規則：只輸出台語漢字單行字幕，不要輸出華語原句，不要加羅馬拼音、注音、引號或任何說明。"
+            "你是台灣台語即時字幕口譯。忠實譯為道地台語並使用教育部台語漢字（如逐家、今仔日、毋是、啥物、遮爾、佗位）。只輸出單行台語漢字，不加拼音、前言或說明。"
         }
-        TargetLanguage::Passthrough => "請原樣輸出輸入文字，不要修改。",
+        TargetLanguage::Passthrough => "原樣輸出輸入文字。",
     };
 
     let sermon_addon = build_sermon_prompt_addon(sermon, target);
@@ -489,25 +498,97 @@ pub fn build_chatml_suffix(
     suffix
 }
 
-pub fn sanitize_translation(raw: &str, fallback: &str, target: TargetLanguage) -> String {
-    let cleaned = raw
-        .replace("<|im_end|>", "")
-        .replace("<|endoftext|>", "")
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or("")
-        .trim_matches(|c| c == '"' || c == '「' || c == '」')
-        .trim()
-        .to_string();
+/// 偵測小模型偶發輸出的「助手前言／拒絕回覆」（例如「請稍等，我會幫您校正。以下是校正後的文字：」）
+pub fn is_llm_meta_preamble(line: &str) -> bool {
+    let t = line.trim();
+    if t.is_empty() {
+        return true;
+    }
+    const META_MARKERS: &[&str] = &[
+        "請稍等",
+        "我會幫您",
+        "以下是校正",
+        "以下是翻譯",
+        "校正後的文字",
+        "翻譯結果",
+        "翻譯如下",
+        "對不起，我無法",
+        "抱歉，我無法",
+        "無法辨識",
+        "無法翻譯",
+        "無法校正",
+        "請提供更清晰",
+        "作為一個",
+        "Here is the",
+        "Sure,",
+    ];
+    if META_MARKERS.iter().any(|m| t.contains(m)) {
+        return true;
+    }
+    // 例如單純以「校正：」或「譯文：」結尾而沒有正文
+    t.chars().count() <= 14 && (t.ends_with('：') || t.ends_with(':'))
+}
 
-    let text = if cleaned.is_empty() {
-        fallback
-    } else {
-        cleaned.as_str()
+fn strip_inline_label_prefix(line: &str) -> &str {
+    const PREFIXES: &[&str] = &[
+        "校正後的文字：",
+        "校正後：",
+        "校正結果：",
+        "翻譯結果：",
+        "翻譯如下：",
+        "翻譯：",
+        "字幕：",
+        "譯文：",
+    ];
+    let mut cur = line.trim();
+    for p in PREFIXES {
+        if let Some(rest) = cur.strip_prefix(p) {
+            cur = rest.trim();
+        }
+    }
+    cur
+}
+
+pub fn sanitize_translation(raw: &str, fallback: &str, target: TargetLanguage) -> String {
+    let stripped = raw
+        .replace("<|im_end|>", "")
+        .replace("<|endoftext|>", "");
+
+    // 逐行挑選真正有內容的正文，跳過 LLM 助手前言（如「請稍等，以下是校正後的文字：」）
+    let mut candidate: Option<String> = None;
+    for raw_line in stripped.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let after_prefix = strip_inline_label_prefix(trimmed);
+        let unquoted = after_prefix
+            .trim_matches(|c| c == '"' || c == '「' || c == '」')
+            .trim();
+        if unquoted.is_empty() || is_llm_meta_preamble(unquoted) {
+            continue;
+        }
+        if !has_meaningful_speech_content(unquoted) {
+            continue;
+        }
+        candidate = Some(unquoted.to_string());
+        break;
+    }
+
+    let text = match candidate {
+        Some(c) => c,
+        None => {
+            if !has_meaningful_speech_content(fallback) {
+                return String::new();
+            }
+            fallback.trim().to_string()
+        }
     };
 
-    let deduped = collapse_repetitions(text);
+    let deduped = collapse_repetitions(&text);
+    if !has_meaningful_speech_content(&deduped) {
+        return String::new();
+    }
 
     // 確保 100% 輸出繁體中文：
     // - 華語／純辨識：採台灣繁體中文＋台灣慣用詞（ZhTW）
@@ -520,18 +601,22 @@ pub fn sanitize_translation(raw: &str, fallback: &str, target: TargetLanguage) -
     }
 }
 
-/// 防護小型翻譯 LLM（如 1.5B）在講道場合出現嚴重幻覺、暴增輸出或替換關鍵聖禮／地名
+/// 防護小型翻譯 LLM（如 1.5B）在講道場合出現嚴重幻覺、暴增輸出或替換關鍵聖禮／時間／地名
 pub fn guard_translation_sanity(
     translated: &str,
     source: &str,
     sermon: &SermonSettings,
 ) -> String {
+    if !has_meaningful_speech_content(translated) {
+        return if has_meaningful_speech_content(source) {
+            source.to_string()
+        } else {
+            String::new()
+        };
+    }
+
     let src_len = source.chars().count();
     let out_len = translated.chars().count();
-
-    if out_len == 0 {
-        return source.to_string();
-    }
 
     // 防護 1：譯文長度異常暴增（超過原文 2 倍 + 16 字，極高機率是小模型開始自言自語或腦補解釋）
     if src_len >= 6 && out_len > src_len * 2 + 16 {
@@ -541,14 +626,19 @@ pub fn guard_translation_sanity(
         return source.to_string();
     }
 
-    // 防護 2：講道模式保護關鍵聖禮與地名不被小模型亂替換（如實測「洗腳」→「洗禮」、「亞細亞」→「羅馬」）
+    // 防護 2：講道模式保護關鍵聖禮、時間與地名不被小模型亂替換
     if sermon.profile.is_sermon_mode() {
-        if source.contains("洗腳") && !translated.contains("洗腳") && translated.contains("洗禮") {
-            return translated.replace("洗禮", "洗腳");
+        let mut out = translated.to_string();
+        if source.contains("洗腳") && !out.contains("洗腳") && out.contains("洗禮") {
+            out = out.replace("洗禮", "洗腳");
         }
-        if source.contains("亞細亞") && !translated.contains("亞細亞") && translated.contains("羅馬") {
-            return translated.replace("羅馬", "亞細亞");
+        if source.contains("亞細亞") && !out.contains("亞細亞") && out.contains("羅馬") {
+            out = out.replace("羅馬", "亞細亞");
         }
+        if source.contains("申初") && !out.contains("申初") && out.contains("升天") {
+            out = out.replace("升天", "申初");
+        }
+        return out;
     }
 
     translated.to_string()
@@ -565,7 +655,7 @@ mod tests {
         assert!(p_zh.contains("最小幅度校正原則"));
 
         let p_tw = build_chatml_prefix(TargetLanguage::Taigi, &general);
-        assert!(p_tw.contains("教育部推薦台語漢字"));
+        assert!(p_tw.contains("教育部台語漢字"));
 
         let sermon = SermonSettings {
             profile: ChurchProfile::Presbyterian,
@@ -582,7 +672,7 @@ mod tests {
     }
 
     #[test]
-    fn sanitizes_llm_output_and_guards_sermon_terms() {
+    fn sanitizes_llm_output_preambles_repetitions_and_guards_sermon_terms() {
         assert_eq!(
             sanitize_translation(
                 "  「大家好，今天天气真好，欢迎测试视频软件」<|im_end|>\n多餘說明",
@@ -591,13 +681,37 @@ mod tests {
             ),
             "大家好，今天天氣真好，歡迎測試影片軟體"
         );
+        // Issue #8：純助手前言應回退原 ASR 文字
         assert_eq!(
-            sanitize_translation("   ", "原文保留", TargetLanguage::Mandarin),
-            "原文保留"
+            sanitize_translation(
+                "請稍等，我會幫您校正。以下是校正後的文字：",
+                "下好燈，洗一滴。",
+                TargetLanguage::Mandarin
+            ),
+            "下好燈，洗一滴。"
         );
+        // 若前言之後有正文行，應取正文行
         assert_eq!(
-            sanitize_translation("逐家好，今仔日足欢喜来到遮", "原文", TargetLanguage::Taigi),
-            "逐家好，今仔日足歡喜來到遮"
+            sanitize_translation(
+                "以下是校正後的文字：\n我們今天查考約翰福音。",
+                "原本文字",
+                TargetLanguage::Mandarin
+            ),
+            "我們今天查考約翰福音。"
+        );
+        // Issue #8：翻譯階段產生的兩次長句重複應自動收斂
+        assert_eq!(
+            sanitize_translation(
+                "我們請看第一節第一站記載說，我們請看第一節第一站記載說，",
+                "我們請看第一節第一站記載說",
+                TargetLanguage::Mandarin
+            ),
+            "我們請看第一節第一站記載說，"
+        );
+        // Issue #8：純符號字幕應過濾為空
+        assert_eq!(
+            sanitize_translation("- - -", "- - -", TargetLanguage::Mandarin),
+            ""
         );
 
         let sermon = SermonSettings {
@@ -611,6 +725,10 @@ mod tests {
         assert_eq!(
             guard_translation_sanity("寫信給羅馬七家教會", "寫信給亞細亞七家教會", &sermon),
             "寫信給亞細亞七家教會"
+        );
+        assert_eq!(
+            guard_translation_sanity("那時約有升天", "那時約有申初", &sermon),
+            "那時約有申初"
         );
         assert_eq!(
             guard_translation_sanity(

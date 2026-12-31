@@ -512,7 +512,9 @@ impl LivePipeline {
                 };
 
                 // 檔案測試同樣啟用獨立 LLM 並行執行緒＋兩階段漸進推送
-                let (llm_tx, llm_rx) = std::sync::mpsc::sync_channel::<LlmJob>(32);
+                // 佇列容量設為 2：維持 ASR／LLM 並行重疊，同時避免高速 Qwen3-ASR 搶先堆積大量未翻譯段、
+                // 搶走純 CPU 算力而拉高每句定稿等待延遲（Issue #10）
+                let (llm_tx, llm_rx) = std::sync::mpsc::sync_channel::<LlmJob>(2);
                 let llm_models = models.clone();
                 let llm_state = state.clone();
                 let llm_caption_tx = caption_tx.clone();
@@ -836,7 +838,8 @@ fn run_llm_worker(
 ) {
     let mut loaded: Option<(TranslatorProfile, ComputePreference, EmbeddedTranslator)> = None;
 
-    // 若一開始就非純辨識模式，先預載翻譯模型（避免第一句額外花時間載入 GGUF）
+    // 若一開始就非純辨識模式，先預載翻譯模型（避免第一句額外花時間載入 GGUF）；
+    // 若為純辨識模式，絕不載入翻譯模型，以節省記憶體（Issue #7）。
     if *state.target_language.read() != TargetLanguage::Passthrough {
         let pref = *state.compute_pref.read();
         let tr_profile = *state.translator_profile.read();
@@ -852,6 +855,8 @@ fn run_llm_worker(
                 }
             }
         }
+    } else {
+        *state.active_llm_backend.write() = "純辨識模式（已跳過翻譯模型）".to_string();
     }
 
     let mut pending_job: Option<LlmJob> = None;
@@ -864,6 +869,18 @@ fn run_llm_worker(
                 Err(_) => break,
             },
         };
+
+        // 雙重防護：若目前目標語言或該筆工作已切為純辨識，絕不載入翻譯模型，並主動釋放已載入模型記憶體
+        if first_job.target == TargetLanguage::Passthrough
+            || *state.target_language.read() == TargetLanguage::Passthrough
+        {
+            if loaded.take().is_some() {
+                *state.active_llm_backend.write() = "純辨識模式（已釋放翻譯模型）".to_string();
+            }
+            let note = format!("ASR: {}", first_job.asr_provider);
+            let _ = caption_tx.send(finalize_fallback(first_job, note));
+            continue;
+        }
 
         let pref = *state.compute_pref.read();
         let tr_profile = *state.translator_profile.read();
@@ -906,6 +923,15 @@ fn run_llm_worker(
 
         let mut current = Some(first_job);
         while let Some(job) = current.take() {
+            if job.target == TargetLanguage::Passthrough
+                || *state.target_language.read() == TargetLanguage::Passthrough
+            {
+                let note = format!("ASR: {}", job.asr_provider);
+                let _ = caption_tx.send(finalize_fallback(job, note));
+                // 離開內部 session 以釋放已載入的翻譯模型記憶體
+                break;
+            }
+
             let now_pref = *state.compute_pref.read();
             let now_prof = *state.translator_profile.read();
             if now_prof != tr_profile || now_pref != pref {
@@ -919,6 +945,12 @@ fn run_llm_worker(
                 Ok(next) => current = Some(next),
                 Err(_) => return,
             }
+        }
+
+        // 先釋放借用 translator 的 session，再於切換純辨識模式時立即卸載 GGUF 模型記憶體
+        drop(session);
+        if *state.target_language.read() == TargetLanguage::Passthrough && loaded.take().is_some() {
+            *state.active_llm_backend.write() = "純辨識模式（已釋放翻譯模型）".to_string();
         }
     }
 }

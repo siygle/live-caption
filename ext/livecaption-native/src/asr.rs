@@ -1,5 +1,7 @@
 use crate::hardware::asr_provider_candidates;
-use crate::models::{AsrModelFiles, ModelManager};
+#[cfg(feature = "ai-engines")]
+use crate::models::AsrModelFiles;
+use crate::models::ModelManager;
 use crate::types::{AsrProfile, ComputePreference};
 use anyhow::{Result, anyhow};
 use zhconv::{Variant, zhconv};
@@ -36,9 +38,15 @@ impl EmbeddedAsrEngine {
 
         #[cfg(feature = "ai-engines")]
         {
-            let threads = std::thread::available_parallelism()
-                .map(|n| (n.get() / 2).clamp(2, 8) as i32)
+            // Whisper/Breeze 運算遠重於翻譯 LLM（實測 8 核機只用到 ~450% CPU），配置 3/4 核心提速；
+            // Qwen3-ASR 較輕量，配置 1/2 核心避免與純 CPU LLM 搶核。
+            let cores = std::thread::available_parallelism()
+                .map(|n| n.get())
                 .unwrap_or(4);
+            let threads = match &files {
+                AsrModelFiles::Whisper { .. } => ((cores * 3) / 4).clamp(2, 8) as i32,
+                AsrModelFiles::Qwen3Asr { .. } => (cores / 2).clamp(2, 6) as i32,
+            };
 
             let candidates = asr_provider_candidates(pref);
             let mut last_err = String::new();
@@ -145,7 +153,7 @@ impl EmbeddedAsrEngine {
         self.hotwords.as_deref()
     }
 
-    /// 辨識一段 16kHz 單聲道語音，回傳清理、防熱詞外洩與防重複迴圈後的繁體文字
+    /// 辨識一段 16kHz 單聲道語音，回傳清理、防熱詞外洩、防異語幻覺與防重複迴圈後的繁體文字
     pub fn transcribe(&self, samples_16k: &[f32]) -> Result<String> {
         if samples_16k.is_empty() {
             return Ok(String::new());
@@ -170,7 +178,7 @@ impl EmbeddedAsrEngine {
     }
 }
 
-/// 清理 Whisper / Breeze / Qwen3-ASR 常見雜訊、重複迴圈與熱詞外洩
+/// 清理 Whisper / Breeze / Qwen3-ASR 常見雜訊、重複迴圈、異語幻覺與熱詞外洩
 #[allow(dead_code)]
 pub fn clean_asr_output(raw: &str) -> String {
     clean_asr_output_with_hotwords(raw, None)
@@ -187,7 +195,7 @@ pub fn clean_asr_output_with_hotwords(raw: &str, active_hotwords: Option<&str>) 
     } else {
         trimmed
     };
-    if cleaned.is_empty() {
+    if !has_meaningful_speech_content(cleaned) {
         return String::new();
     }
     // 過濾 Whisper 靜音常見幻覺短詞
@@ -203,17 +211,93 @@ pub fn clean_asr_output_with_hotwords(raw: &str, active_hotwords: Option<&str>) 
         return String::new();
     }
 
+    // 防護 1：過濾多語 ASR 偶發的異語幻覺（如將華語誤辨成葡萄牙文／西班牙文／俄文／韓文等，保留中英夾雜）
+    if is_unexpected_foreign_language(cleaned) {
+        tracing::warn!("Filtered unexpected foreign-language ASR hallucination: {cleaned}");
+        return String::new();
+    }
+
     // 強制將簡體字即時轉換為台灣繁體中文與台灣常用詞
     let trad = to_taiwan_traditional(cleaned);
 
-    // 防護 1：過濾 Qwen3-ASR 熱詞清單外洩（例如整串「創世記、出埃及記、利未記…」被當字幕吐出）
+    // 防護 2：過濾 Qwen3-ASR 熱詞清單外洩（例如整串熱詞被當字幕吐出）
     if is_hotword_leak(&trad, active_hotwords) {
         tracing::warn!("Filtered Qwen3-ASR hotword-list leak: {trad}");
         return String::new();
     }
 
-    // 防護 2：截斷／收斂 Breeze-ASR / Whisper 重複迴圈幻覺
-    collapse_repetitions(&trad)
+    // 防護 3：截斷／收斂 Breeze-ASR / Whisper 重複迴圈幻覺
+    let deduped = collapse_repetitions(&trad);
+    if !has_meaningful_speech_content(&deduped) {
+        return String::new();
+    }
+    deduped
+}
+
+/// 檢查文字是否包含實質語言內容（過濾 `- - -`、`...`、`——` 等純符號／純標點輸出）
+pub fn has_meaningful_speech_content(text: &str) -> bool {
+    text.chars().any(|c| c.is_alphanumeric() || is_cjk_char(c))
+}
+
+fn is_cjk_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x3100..=0x312F
+    )
+}
+
+/// 偵測在華語／台語場景中突然出現的異語幻覺（例如 Qwen3-ASR 辨識出葡萄牙文 `ponto o ato que irá em guerra, tá?`），
+/// 同時完整保留台灣講者正常夾雜的英文詞句（如 `Zoom`、`Thank you`、`Amen`、`OK`）。
+pub fn is_unexpected_foreign_language(text: &str) -> bool {
+    let mut cjk_count = 0usize;
+    let mut non_cjk_non_latin_script = 0usize;
+    let mut accented_latin_count = 0usize;
+
+    for c in text.chars() {
+        if is_cjk_char(c) {
+            cjk_count += 1;
+        } else if c.is_alphabetic() {
+            if c.is_ascii_alphabetic() {
+                // ASCII 英文字母允許正常夾雜
+            } else if matches!(c as u32, 0x00C0..=0x024F | 0x1E00..=0x1EFF) {
+                // 帶變音符號的拉丁字母（葡／西／法／德／越語，如 á, é, í, ó, ú, ã, ç, ñ, ü）
+                accented_latin_count += 1;
+            } else {
+                // 俄文、阿拉伯文、韓文、泰文、日文假名、希伯來文、天城文等
+                non_cjk_non_latin_script += 1;
+            }
+        }
+    }
+
+    // 只要句子含中文漢字（例如台灣華語夾雜外語詞或人名），一律保留
+    if cjk_count > 0 {
+        return false;
+    }
+
+    // 1) 純非中非拉丁外語（俄／阿／韓／泰／日文假名等）>= 3 字直接濾除
+    if non_cjk_non_latin_script >= 3 {
+        return true;
+    }
+
+    // 2) 無漢字且出現非英文變音拉丁字元（如 `irá`、`tá?`、`não`、`está`）直接判定為非英語外文幻覺
+    if accented_latin_count >= 1 {
+        return true;
+    }
+
+    // 3) 無變音符號的純拉丁句：若命中 >= 2 個典型葡／西／法／德語功能詞，判定為異語幻覺
+    const FOREIGN_LATIN_STOPWORDS: &[&str] = &[
+        "que", "nao", "para", "com", "uma", "por", "esta", "isso", "voce", "ponto", "guerra",
+        "los", "las", "del", "pero", "muy", "porque", "est", "les", "des", "pour", "avec", "une",
+        "dans", "der", "die", "das", "und", "nicht", "ist", "ich",
+    ];
+    let foreign_hits = text
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_ascii_lowercase())
+        .filter(|w| FOREIGN_LATIN_STOPWORDS.contains(&w.as_str()))
+        .count();
+
+    foreign_hits >= 2
 }
 
 /// 偵測 Qwen3-ASR 是否把熱詞清單本身當成辨識文字輸出
@@ -243,7 +327,7 @@ pub fn is_hotword_leak(text: &str, active_hotwords: Option<&str>) -> bool {
         return false;
     }
 
-    // 扣除標點與空白後，若超過一半字元都是清單熱詞（或單句內一次出現 >= 5 個清單熱詞且含大量頓號/逗號），判定為熱詞外洩
+    // 扣除標點與空白後，若超過一半字元都是清單熱詞（或單句內一次出現 >= 4 個清單熱詞且含大量頓號/逗號），判定為熱詞外洩
     let content_chars = text
         .chars()
         .filter(|c| !c.is_whitespace() && !matches!(c, ',' | '，' | '、' | '。' | ';' | '；'))
@@ -259,7 +343,10 @@ pub fn is_hotword_leak(text: &str, active_hotwords: Option<&str>) -> bool {
     coverage >= 0.55 || (matched_terms >= 4 && list_separators >= 3 && coverage >= 0.35)
 }
 
-/// 偵測並收斂 ASR／LLM 常見的連續重複詞句迴圈（例如 Breeze-ASR 同一段連續鬼打牆重複 10 次）
+/// 偵測並收斂 ASR／LLM 常見的連續重複詞句迴圈：
+/// - 單字連續重複 >= 5 次（如「啊啊啊啊啊」）→ 收斂為 1 字
+/// - 短片語（2..=5 字）連續重複 >= 3 次 → 收斂為 1 次（保留正常的「阿們，阿們」強調）
+/// - 較長子句（>= 6 字）連續重複 >= 2 次（如 LLM 重複整句「我們請看第一節…，我們請看第一節…」）→ 收斂為 1 次
 pub fn collapse_repetitions(input: &str) -> String {
     let chars: Vec<char> = input.chars().collect();
     if chars.len() < 6 {
@@ -270,7 +357,7 @@ pub fn collapse_repetitions(input: &str) -> String {
     let mut i = 0usize;
 
     while i < chars.len() {
-        // 1) 檢查單字連續鬼打牆（>= 5 次，如「啊啊啊啊啊」）
+        // 1) 檢查單字連續鬼打牆（>= 5 次）
         let mut same_run = 1usize;
         while i + same_run < chars.len() && chars[i + same_run] == chars[i] {
             same_run += 1;
@@ -281,16 +368,21 @@ pub fn collapse_repetitions(input: &str) -> String {
             continue;
         }
 
-        // 2) 檢查 2..=32 字元子句連續重複 >= 3 次（允許中間夾雜空白或標點）
-        let max_unit = ((chars.len() - i) / 3).min(32);
+        // 2) 檢查重複子句：短詞需 >= 3 次，長句（>= 6 字）>= 2 次即收斂
+        let max_unit = ((chars.len() - i) / 2).min(40);
         let mut collapsed = false;
         for unit_len in 2..=max_unit {
+            let min_reps = if unit_len >= 6 { 2 } else { 3 };
+            if i + unit_len * min_reps > chars.len() {
+                continue;
+            }
             let pattern = &chars[i..i + unit_len];
-            // 跳過全標點/空白的 pattern
-            if pattern
+            // 跳過全標點/空白或僅 1 個有效字的 pattern
+            let meaningful = pattern
                 .iter()
-                .all(|c| c.is_whitespace() || matches!(c, ',' | '，' | '。' | '、' | '！' | '？'))
-            {
+                .filter(|c| c.is_alphanumeric() || is_cjk_char(**c))
+                .count();
+            if meaningful < 2 {
                 continue;
             }
             let mut reps = 1usize;
@@ -298,7 +390,7 @@ pub fn collapse_repetitions(input: &str) -> String {
             loop {
                 let mut next = cursor;
                 while next < chars.len()
-                    && (chars[next].is_whitespace() || matches!(chars[next], ',' | '，' | '、'))
+                    && (chars[next].is_whitespace() || matches!(chars[next], ',' | '，' | '、' | '。'))
                 {
                     next += 1;
                 }
@@ -309,7 +401,8 @@ pub fn collapse_repetitions(input: &str) -> String {
                     break;
                 }
             }
-            if reps >= 3 {
+            if reps >= min_reps {
+                // 順便吃掉尾端重複帶出的殘餘逗號
                 out.extend_from_slice(pattern);
                 i = cursor;
                 collapsed = true;
@@ -348,8 +441,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn filters_known_silence_hallucinations() {
+    fn filters_known_silence_hallucinations_and_punctuation_only() {
         assert_eq!(clean_asr_output("  感謝觀看  "), "");
+        assert_eq!(clean_asr_output(" - - - "), "");
+        assert_eq!(clean_asr_output("……。，"), "");
         assert_eq!(clean_asr_output("  今仔日天氣真好  "), "今仔日天氣真好");
         assert_eq!(
             clean_asr_output("language Chinese<asr_text>大家好，今天来测试视频软件和网络字幕"),
@@ -358,9 +453,23 @@ mod tests {
     }
 
     #[test]
+    fn filters_unexpected_foreign_hallucinations_while_keeping_english() {
+        // Issue #12 實測葡萄牙文誤辨
+        assert_eq!(clean_asr_output("ponto o ato que irá em guerra, tá?"), "");
+        // 俄文／韓文幻覺
+        assert_eq!(clean_asr_output("привет как дела"), "");
+        assert_eq!(clean_asr_output("안녕하세요 감사합니다"), "");
+        // 保留正常中英夾雜與常見英文詞
+        assert_eq!(
+            clean_asr_output("今天我們用 Zoom 一起禱告，Amen"),
+            "今天我們用 Zoom 一起禱告，Amen"
+        );
+        assert_eq!(clean_asr_output("Thank you, Amen"), "Thank you, Amen");
+    }
+
+    #[test]
     fn detects_and_rejects_qwen3_hotword_list_leak() {
         let hw = "耶穌基督,聖靈,阿們,哈利路亞,洗腳禮,聖餐禮,施洗約翰,福音";
-        // 外洩：整串熱詞被當字幕吐出
         assert_eq!(
             clean_asr_output_with_hotwords(
                 "耶穌基督、聖靈、阿們、哈利路亞、洗腳禮、聖餐禮、施洗約翰",
@@ -368,7 +477,6 @@ mod tests {
             ),
             ""
         );
-        // 正常講道句（即使包含兩個熱詞）不應被誤殺
         assert_eq!(
             clean_asr_output_with_hotwords(
                 "今天我們在主裡思想耶穌基督設立洗腳禮的寶貴意義，感謝主。",
@@ -379,13 +487,18 @@ mod tests {
     }
 
     #[test]
-    fn collapses_breeze_asr_repetition_loops() {
+    fn collapses_breeze_and_llm_repetition_loops() {
         let looped = "我們要感謝主，我們要感謝主，我們要感謝主，我們要感謝主，我們要感謝主";
         assert_eq!(collapse_repetitions(looped), "我們要感謝主");
+
+        // Issue #8 實測 LLM 兩次重複長句
+        let twice = "我們請看第一節第一站記載說，我們請看第一節第一站記載說，";
+        assert_eq!(collapse_repetitions(twice), "我們請看第一節第一站記載說，");
 
         let exact_loop = "耶穌愛你耶穌愛你耶穌愛你耶穌愛你";
         assert_eq!(collapse_repetitions(exact_loop), "耶穌愛你");
 
+        // 正常兩次短強調不應被誤砍
         let normal = "阿們，阿們，感謝主賜下恩典。";
         assert_eq!(collapse_repetitions(normal), normal);
     }

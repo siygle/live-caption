@@ -1,0 +1,6 @@
+# 確保在 ext/livecaption-native 目錄下執行 cargo test / build 時同樣套用 Linux $ORIGIN RUNPATH
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "link-arg=-Wl,-rpath,$ORIGIN"]
+
+[target.aarch64-unknown-linux-gnu]
+rustflags = ["-C", "link-arg=-Wl,-rpath,$ORIGIN"]

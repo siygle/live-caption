@@ -36,23 +36,39 @@ fn main() {
     }
 
     if target_os == "linux" {
-        // 1) 讓打包後的 Linux 執行檔自動從同層目錄載入隨附的 libsherpa-onnx*.so 與 libonnxruntime*.so
+        // 1) 搭配專案根目錄 .cargo/config.toml 的 `-Wl,-rpath,$ORIGIN`，
+        //    同時於 build.rs 內為本 crate 自身測試目標補上 $ORIGIN rpath。
         println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN");
 
-        // 2) 若設定了 SHERPA_ONNX_LIB_DIR，一併寫入 rpath，讓本地 nsh check / cargo test / nsh run 免手動設 LD_LIBRARY_PATH
+        // 2) 收集所有可用的 sherpa-onnx Linux 共享函式庫目錄（SHERPA_ONNX_LIB_DIR 與 prebuilt 快取）
+        let mut lib_dirs: Vec<PathBuf> = Vec::new();
         if let Ok(lib_dir) = std::env::var("SHERPA_ONNX_LIB_DIR") {
             let p = PathBuf::from(&lib_dir);
             if p.is_dir() {
                 println!("cargo:rustc-link-search=native={}", p.display());
                 println!("cargo:rustc-link-arg=-Wl,-rpath,{}", p.display());
+                lib_dirs.push(p);
             }
         }
 
-        // 3) 同時自動掃描 Cargo target/sherpa-onnx-prebuilt 快取目錄，省去手動指定路徑
-        if let Ok(out_dir) = std::env::var("OUT_DIR") {
-            for candidate in discover_linux_sherpa_lib_dirs(Path::new(&out_dir)) {
+        if let Ok(out_dir_str) = std::env::var("OUT_DIR") {
+            let out_dir = PathBuf::from(&out_dir_str);
+            for candidate in discover_linux_sherpa_lib_dirs(&out_dir) {
                 println!("cargo:rustc-link-search=native={}", candidate.display());
                 println!("cargo:rustc-link-arg=-Wl,-rpath,{}", candidate.display());
+                if !lib_dirs.contains(&candidate) {
+                    lib_dirs.push(candidate);
+                }
+            }
+
+            // 3) 將 libsherpa-onnx*.so* 與 libonnxruntime*.so* 複製到目前 profile 輸出目錄
+            //    （如 target/describe/、target/debug/、target/release/），
+            //    讓 nsh check (describe 執行檔)、cargo test 與本機執行皆可透過 $ORIGIN 直接載入，
+            //    無須手動設定 LD_LIBRARY_PATH。
+            if let Some(profile_dir) = resolve_profile_dir(&out_dir) {
+                for src_dir in &lib_dirs {
+                    copy_linux_runtime_sos(src_dir, &profile_dir);
+                }
             }
         }
     }
@@ -74,4 +90,44 @@ fn discover_linux_sherpa_lib_dirs(out_dir: &Path) -> Vec<PathBuf> {
         }
     }
     found
+}
+
+/// 兼容舊版（`<profile>/build/<pkg>-<hash>/out`）與新版 Cargo（`<profile>/build/<pkg>/<hash>/out`），
+/// 往上尋找 `build` 目錄並取其父層，精準取得 `<target_dir>/<profile>`（如 `target/describe`、`target/debug`、`target/release`）。
+fn resolve_profile_dir(out_dir: &Path) -> Option<PathBuf> {
+    for ancestor in out_dir.ancestors() {
+        if ancestor.file_name().and_then(|n| n.to_str()) == Some("build") {
+            return ancestor.parent().map(Path::to_path_buf);
+        }
+    }
+    out_dir.ancestors().nth(3).map(Path::to_path_buf)
+}
+
+fn copy_linux_runtime_sos(src_dir: &Path, dst_dir: &Path) {
+    if !dst_dir.is_dir() || src_dir == dst_dir {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(src_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let is_runtime_so = (name.starts_with("libsherpa-onnx") || name.starts_with("libonnxruntime"))
+            && name.contains(".so");
+        if !is_runtime_so || !path.is_file() {
+            continue;
+        }
+        let target = dst_dir.join(name);
+        let needs_copy = match (std::fs::metadata(&path), std::fs::metadata(&target)) {
+            (Ok(src_m), Ok(dst_m)) => src_m.len() != dst_m.len(),
+            (Ok(_), Err(_)) => true,
+            _ => false,
+        };
+        if needs_copy {
+            let _ = std::fs::copy(&path, &target);
+        }
+    }
 }

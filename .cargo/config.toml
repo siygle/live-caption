@@ -1,0 +1,7 @@
+# 確保 Linux 上所有由本專案產生的執行檔（含 nsh describe、打包的 LiveCaption 與本機測試／benchmark）
+# 皆自動帶入 $ORIGIN RUNPATH，無需手動設定 LD_LIBRARY_PATH 即可載入同層目錄的 sherpa-onnx 共享函式庫。
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "link-arg=-Wl,-rpath,$ORIGIN"]
+
+[target.aarch64-unknown-linux-gnu]
+rustflags = ["-C", "link-arg=-Wl,-rpath,$ORIGIN"]

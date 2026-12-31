@@ -29,7 +29,7 @@ const COMPACT_MANDARIN_CHURCH_HOTWORDS: &[&str] = &[
 const MAX_ASR_HOTWORD_COUNT: usize = 12;
 const MAX_ASR_HOTWORD_CHARS: usize = 64;
 
-/// 講道語音辨識常見確定性錯字／諧音修正（零延遲，含台灣各教會與真耶穌教會實測高頻錯字）
+/// 講道語音辨識常見確定性錯字／諧音修正（零延遲，Breeze 與 Qwen3 皆套用）
 const SERMON_FIXED_TYPOS: &[(&str, &str)] = &[
     // 禱告與讚美用語
     ("阿門", "阿們"),
@@ -43,15 +43,20 @@ const SERMON_FIXED_TYPOS: &[(&str, &str)] = &[
     ("耶和滑", "耶和華"),
     ("以馬內力", "以馬內利"),
     ("以馬內莉", "以馬內利"),
-    // 聖禮與教會聚會專詞（含實測錯誤：洗腳禮、聖餐禮、安息日、新受洗同靈、靈恩佈道會）
+    // 聖禮與教會聚會專詞（含實測錯誤：洗腳禮、洗腳、聖餐禮、安息日、新受洗同靈、靈恩佈道會）
     ("西卡類", "洗腳禮"),
     ("西郊旅", "洗腳禮"),
     ("洗角禮", "洗腳禮"),
     ("洗腳裡", "洗腳禮"),
+    ("洗教禮", "洗腳禮"),
+    ("藉由洗教", "藉由洗腳"),
+    ("洗教來", "洗腳來"),
     ("盛餐禮", "聖餐禮"),
     ("聖參禮", "聖餐禮"),
     ("新秀學同齡", "新受洗同靈"),
     ("新受洗同齡", "新受洗同靈"),
+    ("新秀雪統領", "新受洗同靈"),
+    ("新受洗統領", "新受洗同靈"),
     ("安惜日", "安息日"),
     ("安洗日", "安息日"),
     ("靈恩步道會", "靈恩佈道會"),
@@ -60,13 +65,26 @@ const SERMON_FIXED_TYPOS: &[(&str, &str)] = &[
     ("什一奉線", "十一奉獻"),
     ("什一奉獻", "十一奉獻"),
     ("弟兄姐妹", "弟兄姊妹"),
+    ("君尊濟世", "君尊祭司"),
     // 聖經人物、地名與稱謂（限定安全詞組，避免誤改日常詞彙）
     ("詩七約翰", "施洗約翰"),
     ("詩奇與漢", "施洗約翰"),
     ("施洗約漢", "施洗約翰"),
     ("私洗約翰", "施洗約翰"),
+    ("十七歲約翰", "施洗約翰"),
+    ("詩席約翰", "施洗約翰"),
+    ("世襲約翰", "施洗約翰"),
+    ("深正", "申初"),
+    ("深震", "申初"),
+    ("升正", "申初"),
+    ("約有深圳", "約有申初"),
+    ("約在深圳", "約在申初"),
+    ("大約深圳", "大約申初"),
     ("西門比特", "西門彼得"),
     ("使徒比特", "使徒彼得"),
+    ("像比特說", "像彼得說"),
+    ("比特說的", "彼得說的"),
+    ("比特回答", "彼得回答"),
     ("西比泰", "西庇太"),
     ("西必太", "西庇太"),
     ("西畢太", "西庇太"),
@@ -220,6 +238,9 @@ pub fn apply_church_corrections(text: &str, settings: &SermonSettings) -> String
         }
     }
 
+    // 上下文安全校正：僅在福音書／講道語境出現時才修正易與日常詞混淆的 lobby → 拉比
+    out = apply_contextual_church_corrections(&out);
+
     match settings.profile {
         ChurchProfile::Presbyterian => {
             for &(from, to) in PRESBYTERIAN_SAFE_MAP {
@@ -241,7 +262,41 @@ pub fn apply_church_corrections(text: &str, settings: &SermonSettings) -> String
     out
 }
 
-/// 產生附加於內嵌翻譯 LLM 系統提示詞中的講道背景與宗派校正指示
+fn apply_contextual_church_corrections(input: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    if !lower.contains("lobby") {
+        return input.to_string();
+    }
+    const RABBI_CONTEXT_CUES: &[&str] = &[
+        "耶穌", "約翰", "門徒", "夫子", "老師", "稱為", "叫他", "叫祂", "住在哪", "跟從", "跟隨",
+        "翻出來", "意思",
+    ];
+    if !RABBI_CONTEXT_CUES.iter().any(|cue| input.contains(cue)) {
+        return input.to_string();
+    }
+
+    // 以大小寫不敏感方式將獨立的 lobby/Lobby 替換為「拉比」
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + 5 <= bytes.len() && bytes[i..i + 5].eq_ignore_ascii_case(b"lobby") {
+            let prev_ascii = i > 0 && bytes[i - 1].is_ascii_alphanumeric();
+            let next_ascii = i + 5 < bytes.len() && bytes[i + 5].is_ascii_alphanumeric();
+            if !prev_ascii && !next_ascii {
+                out.push_str("拉比");
+                i += 5;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// 產生精煉附加於內嵌翻譯 LLM 系統提示詞中的講道背景與宗派校正指示（保持精簡以維持低延遲）
 pub fn build_sermon_prompt_addon(settings: &SermonSettings, target: TargetLanguage) -> String {
     let custom = parse_terms(&settings.custom_terms);
     let ctx = settings.sermon_context.trim();
@@ -255,17 +310,17 @@ pub fn build_sermon_prompt_addon(settings: &SermonSettings, target: TargetLangua
     match settings.profile {
         ChurchProfile::Presbyterian => {
             let extra = if target == TargetLanguage::Taigi {
-                "台語講道請優先採用台灣基督長老教會與台語聖經慣用漢字（如：上帝、聖神、耶穌基督、主日禮拜、祈禱、兄姊、恩典、救贖、阿們）。"
+                "長老教會台語講道：優先用上帝、聖神、主日禮拜、祈禱、兄姊、阿們。"
             } else {
-                "此為台灣基督長老教會聚會講道。請校正聖經書卷名、人名地名與神學專詞諧音，統一使用長老教會用語（上帝、聖神、主日禮拜、阿們）。嚴禁更改原有聖禮或地名含義（例如不可把洗腳改為洗禮，不可把亞細亞改為羅馬）。"
+                "長老教會講道：校正聖經專詞諧音，統一用上帝、聖神、主日禮拜、阿們；不可把洗腳改成洗禮或改寫原意。"
             };
             parts.push(extra.to_string());
         }
         ChurchProfile::MandarinChurch => {
             let extra = if target == TargetLanguage::Taigi {
-                "此為基督教聚會講道，請校正聖經書卷名、人名地名與教會專詞諧音（如：耶穌基督、聖靈、恩典、救贖、禱告、阿們）。"
+                "基督教講道：校正聖經與教會專詞（耶穌基督、聖靈、恩典、禱告、阿們）。"
             } else {
-                "此為台灣基督教聚會講道。請依據和合本聖經校正書卷名、人名地名（如施洗約翰、西門彼得、安德烈、西庇太、亞細亞、拉比、羔羊）與教會專詞（如洗腳禮、聖餐禮、安息日、同靈、神、聖靈、弟兄姊妹、阿們）。嚴禁擅自改寫神學名詞或替換意思（例如不可將「洗腳／洗腳禮」改為「洗禮」，不可將「亞細亞」改為「羅馬」）。"
+                "基督教講道：依和合本校正人名地名與教會用語（神、聖靈、洗腳禮、聖餐禮、施洗約翰、彼得、拉比、申初、亞細亞、阿們）；不可把洗腳改洗禮或把申初改升天。"
             };
             parts.push(extra.to_string());
         }
@@ -273,14 +328,11 @@ pub fn build_sermon_prompt_addon(settings: &SermonSettings, target: TargetLangua
     }
 
     if !ctx.is_empty() {
-        parts.push(format!("本日講道主題／經文背景：{ctx}。"));
+        parts.push(format!("本日經文／主題：{ctx}。"));
     }
 
     if !custom.is_empty() {
-        parts.push(format!(
-            "請優先採用以下專有名詞與用字：{}。",
-            custom.join("、")
-        ));
+        parts.push(format!("優先專詞：{}。", custom.join("、")));
     }
 
     parts.join("\n")
@@ -317,12 +369,27 @@ mod tests {
         };
 
         let fixed = apply_church_corrections(
-            "今天安惜日講西卡類和盛餐禮，為新秀學同齡禱告，詩七約翰見證神的高雅，西比泰的兒子與阿世阿勝七家教會。",
+            "今天安惜日講西卡類和盛餐禮，為新秀雪統領禱告，十七歲約翰見證神的高雅，西比泰的兒子與阿世阿勝七家教會。",
             &settings,
         );
         assert_eq!(
             fixed,
             "今天安息日講洗腳禮和聖餐禮，為新受洗同靈禱告，施洗約翰見證神的羔羊，西庇太的兒子與亞細亞七家教會。"
+        );
+
+        let fixed2 = apply_church_corrections(
+            "那時約有深圳，門徒叫他Lobby，像比特說的我們有君尊濟世的身分，耶穌藉由洗教來教導我們。",
+            &settings,
+        );
+        assert_eq!(
+            fixed2,
+            "那時約有申初，門徒叫他拉比，像彼得說的我們有君尊祭司的身分，耶穌藉由洗腳來教導我們。"
+        );
+
+        // 非福音語境的深圳、lobby、比特幣不應被誤改
+        assert_eq!(
+            apply_church_corrections("我在深圳飯店的 lobby 聊比特幣", &settings),
+            "我在深圳飯店的 lobby 聊比特幣"
         );
     }
 
