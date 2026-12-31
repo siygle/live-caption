@@ -80,6 +80,7 @@ export interface EngineSnapshot {
   server_port: number;
   selected_ip: string;
   join_url: string;
+  token_required: boolean;
   audience_count: number;
   active_asr_provider: string;
   active_llm_backend: string;

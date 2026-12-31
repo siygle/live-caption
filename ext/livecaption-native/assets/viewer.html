@@ -269,7 +269,9 @@
       return String(s || "")
         .replace(/&/g, "&amp;")
         .replace(/</g, "&lt;")
-        .replace(/>/g, "&gt;");
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
     }
 
     function render() {
@@ -306,7 +308,9 @@
 
     function connect() {
       const proto = location.protocol === "https:" ? "wss:" : "ws:";
-      const ws = new WebSocket(`${proto}//${location.host}/ws`);
+      const token = new URLSearchParams(location.search).get("token");
+      const wsQuery = token ? `?token=${encodeURIComponent(token)}` : "";
+      const ws = new WebSocket(`${proto}//${location.host}/ws${wsQuery}`);
 
       ws.onopen = () => {
         setStatus("live", `已連線 · 目標語言：${targetLabel}`);

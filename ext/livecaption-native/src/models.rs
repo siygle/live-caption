@@ -2,9 +2,11 @@ use crate::types::{AsrProfile, ModelStatus, TranslatorProfile};
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use parking_lot::RwLock;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 
 #[derive(Debug, Clone)]
@@ -451,7 +453,9 @@ impl ModelManager {
 
     async fn download_pack_inner(&self, spec: &ModelPackSpec) -> Result<()> {
         let client = reqwest::Client::builder()
-            .user_agent("LiveCaption/0.1 (NativeShell)")
+            .user_agent("LiveCaption/1.0 (NativeShell)")
+            .connect_timeout(Duration::from_secs(20))
+            .read_timeout(Duration::from_secs(60))
             .build()?;
 
         let total_files = spec.files.len().max(1) as f32;
@@ -477,30 +481,60 @@ impl ModelManager {
             let total_bytes = resp.content_length().unwrap_or(0);
             let mut stream = resp.bytes_stream();
             let mut out = tokio::fs::File::create(&part).await?;
+            let mut hasher = Sha256::new();
             let mut downloaded: u64 = 0;
 
-            while let Some(chunk) = stream.next().await {
-                let bytes = chunk?;
-                out.write_all(&bytes).await?;
-                downloaded += bytes.len() as u64;
+            let write_result: Result<()> = async {
+                while let Some(chunk) = stream.next().await {
+                    let bytes = chunk?;
+                    out.write_all(&bytes).await?;
+                    hasher.update(&bytes);
+                    downloaded += bytes.len() as u64;
 
-                let file_ratio = if total_bytes > 0 {
-                    (downloaded as f32 / total_bytes as f32).clamp(0.0, 1.0)
-                } else {
-                    0.5
-                };
-                let overall = ((idx as f32) + file_ratio) / total_files;
-                self.progress.write().insert(
-                    spec.id.to_string(),
-                    DownloadState {
-                        downloading: true,
-                        progress: overall.clamp(0.0, 0.99),
-                    },
+                    let file_ratio = if total_bytes > 0 {
+                        (downloaded as f32 / total_bytes as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.5
+                    };
+                    let overall = ((idx as f32) + file_ratio) / total_files;
+                    self.progress.write().insert(
+                        spec.id.to_string(),
+                        DownloadState {
+                            downloading: true,
+                            progress: overall.clamp(0.0, 0.99),
+                        },
+                    );
+                }
+                out.flush().await?;
+                Ok(())
+            }
+            .await;
+
+            drop(out);
+
+            if let Err(err) = write_result {
+                let _ = tokio::fs::remove_file(&part).await;
+                return Err(err);
+            }
+
+            // 完整性檢查：拒絕空檔或與 Content-Length 不符的截斷檔案
+            if downloaded == 0 || (total_bytes > 0 && downloaded != total_bytes) {
+                let _ = tokio::fs::remove_file(&part).await;
+                anyhow::bail!(
+                    "模型檔案下載不完整（{}：預期 {} bytes，實收 {} bytes），已自動清除殘檔。",
+                    file_spec.relative_path,
+                    total_bytes,
+                    downloaded
                 );
             }
 
-            out.flush().await?;
-            drop(out);
+            let digest = hasher.finalize();
+            let sha256_hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+            tracing::info!(
+                "Verified download {} ({downloaded} bytes, sha256={sha256_hex})",
+                file_spec.relative_path
+            );
+
             tokio::fs::rename(&part, &dest).await?;
         }
 
@@ -531,6 +565,24 @@ fn resolve_models_dir() -> PathBuf {
             return PathBuf::from(home)
                 .join("Library")
                 .join("Application Support")
+                .join("LiveCaption")
+                .join("models");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(xdg_data) = std::env::var("XDG_DATA_HOME") {
+            if !xdg_data.trim().is_empty() {
+                return PathBuf::from(xdg_data)
+                    .join("LiveCaption")
+                    .join("models");
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home)
+                .join(".local")
+                .join("share")
                 .join("LiveCaption")
                 .join("models");
         }

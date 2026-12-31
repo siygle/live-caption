@@ -134,6 +134,16 @@ impl LiveCaptionEngine {
         self.pipeline.set_custom_terms(text);
     }
 
+    /// 切換區網字幕 QR Code 隨機存取權杖保護（預設開啟，防止未掃碼裝置偷看字幕）
+    pub fn set_token_required(&self, enabled: bool) {
+        self.pipeline.set_token_required(enabled);
+    }
+
+    /// 立即重新產生新的隨機存取權杖並更新 QR Code 網址
+    pub fn rotate_access_token(&self) {
+        self.pipeline.rotate_access_token();
+    }
+
     /// 重新設定並重啟區網字幕伺服器埠號
     pub fn restart_server(&self, port: u32) -> String {
         match self.pipeline.restart_server(port as u16) {

@@ -490,6 +490,9 @@ pub fn decode_media_file_to_16k_mono(path: &Path) -> Result<Vec<f32>> {
     if !path.is_file() {
         return Err(anyhow!("找不到檔案：{}", path.display()));
     }
+    // 正規化為絕對路徑，避免以 `-` 開頭的特殊檔名被子進程誤判為命令列旗標
+    let safe_path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let safe_path_str = safe_path.to_string_lossy().into_owned();
 
     // 1. 優先使用 ffmpeg（支援幾乎所有影片與音訊格式，且直接輸出 16kHz mono f32le）
     let ffmpeg_candidates = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "ffmpeg"];
@@ -499,7 +502,7 @@ pub fn decode_media_file_to_16k_mono(path: &Path) -> Result<Vec<f32>> {
                 "-v",
                 "error",
                 "-i",
-                &path.to_string_lossy(),
+                &safe_path_str,
                 "-ac",
                 "1",
                 "-ar",
@@ -526,11 +529,14 @@ pub fn decode_media_file_to_16k_mono(path: &Path) -> Result<Vec<f32>> {
     // 2. macOS 內建 afconvert 備援（免安裝 ffmpeg 也能解碼 .m4a / .mp3 / .wav / .aac）
     #[cfg(target_os = "macos")]
     {
+        let mut nonce = [0u8; 8];
+        let _ = getrandom::getrandom(&mut nonce);
+        let nonce_hex: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
         let tmp_wav = std::env::temp_dir().join(format!(
-            "livecaption_import_{}.wav",
+            "livecaption_import_{}_{nonce_hex}.wav",
             std::process::id()
         ));
-        if let Ok(status) = Command::new("/usr/bin/afconvert")
+        let status = Command::new("/usr/bin/afconvert")
             .args([
                 "-f",
                 "WAVE",
@@ -538,28 +544,27 @@ pub fn decode_media_file_to_16k_mono(path: &Path) -> Result<Vec<f32>> {
                 "LEI16@16000",
                 "-c",
                 "1",
-                &path.to_string_lossy(),
+                &safe_path_str,
                 &tmp_wav.to_string_lossy(),
             ])
-            .status()
-        {
-            if status.success() {
-                let parsed = read_pcm16_wav(&tmp_wav);
-                let _ = std::fs::remove_file(&tmp_wav);
-                if let Ok(samples) = parsed {
-                    return Ok(samples);
-                }
-            }
+            .status();
+        let parsed = match status {
+            Ok(s) if s.success() => read_pcm16_wav(&tmp_wav).ok(),
+            _ => None,
+        };
+        let _ = std::fs::remove_file(&tmp_wav);
+        if let Some(samples) = parsed {
+            return Ok(samples);
         }
     }
 
     // 3. 純 Rust WAV 解析備援（適用 16-bit PCM WAV）
-    if path
+    if safe_path
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
     {
-        return read_pcm16_wav(path);
+        return read_pcm16_wav(&safe_path);
     }
 
     Err(anyhow!(

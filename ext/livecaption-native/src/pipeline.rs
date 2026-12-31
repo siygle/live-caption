@@ -6,7 +6,9 @@ use crate::church::{apply_church_corrections, build_asr_hotwords};
 use crate::hardware::{detect_hardware, lower_current_thread_priority};
 use crate::models::ModelManager;
 use crate::qr::encode_qr_matrix;
-use crate::server::{BroadcastEvent, CaptionBroadcastServer, list_lan_interfaces};
+use crate::server::{
+    BroadcastEvent, CaptionBroadcastServer, generate_access_token, list_lan_interfaces,
+};
 use crate::translator::{EmbeddedTranslator, TranslatorSession};
 use crate::types::{
     AsrProfile, AudioDeviceInfo, CaptionEntry, ChurchProfile, ComputePreference, EngineSnapshot,
@@ -45,6 +47,7 @@ struct SharedState {
     sermon_settings: RwLock<SermonSettings>,
     selected_device: RwLock<Option<String>>,
     selected_ip: RwLock<String>,
+    access_token: Arc<RwLock<Option<String>>>,
     active_asr_provider: RwLock<String>,
     active_llm_backend: RwLock<String>,
     captions: Arc<RwLock<VecDeque<CaptionEntry>>>,
@@ -94,6 +97,7 @@ impl LivePipeline {
         let hw = detect_hardware(ComputePreference::Auto);
         let target_label = Arc::new(RwLock::new(TargetLanguage::Mandarin.label().to_string()));
         let captions = Arc::new(RwLock::new(VecDeque::with_capacity(MAX_HISTORY)));
+        let access_token = Arc::new(RwLock::new(Some(generate_access_token())));
 
         let default_asr = models.default_asr_profile();
         let default_translator = models.default_translator_profile();
@@ -115,6 +119,7 @@ impl LivePipeline {
             sermon_settings: RwLock::new(SermonSettings::default()),
             selected_device: RwLock::new(default_device),
             selected_ip: RwLock::new(default_ip),
+            access_token: access_token.clone(),
             active_asr_provider: RwLock::new(hw.asr_provider),
             active_llm_backend: RwLock::new(hw.llm_backend),
             captions: captions.clone(),
@@ -126,6 +131,7 @@ impl LivePipeline {
             DEFAULT_PORT,
             captions,
             target_label,
+            access_token,
         ) {
             Ok(srv) => Some(srv),
             Err(err) => {
@@ -247,6 +253,21 @@ impl LivePipeline {
         self.state.sermon_settings.write().custom_terms = text.trim().to_string();
     }
 
+    pub fn set_token_required(&self, enabled: bool) {
+        let mut guard = self.state.access_token.write();
+        if enabled {
+            if guard.is_none() {
+                *guard = Some(generate_access_token());
+            }
+        } else {
+            *guard = None;
+        }
+    }
+
+    pub fn rotate_access_token(&self) {
+        *self.state.access_token.write() = Some(generate_access_token());
+    }
+
     pub fn restart_server(&self, port: u16) -> Result<()> {
         let mut guard = self.server.lock();
         if let Some(mut old) = guard.take() {
@@ -257,6 +278,7 @@ impl LivePipeline {
             port,
             self.state.captions.clone(),
             self.state.target_label.clone(),
+            self.state.access_token.clone(),
         )?;
         *guard = Some(srv);
         *self.state.last_error.write() = None;
@@ -271,7 +293,11 @@ impl LivePipeline {
             .as_ref()
             .map(|s| s.port())
             .unwrap_or(DEFAULT_PORT);
-        format!("http://{ip}:{port}")
+        let token = self.state.access_token.read().clone();
+        match token {
+            Some(tok) => format!("http://{ip}:{port}/?token={tok}"),
+            None => format!("http://{ip}:{port}"),
+        }
     }
 
     pub fn qr_matrix(&self) -> Result<QrMatrixPayload> {
@@ -664,7 +690,12 @@ impl LivePipeline {
             None => (false, DEFAULT_PORT, 0),
         };
         let selected_ip = self.state.selected_ip.read().clone();
-        let join_url = format!("http://{selected_ip}:{server_port}");
+        let token_opt = self.state.access_token.read().clone();
+        let token_required = token_opt.is_some();
+        let join_url = match token_opt {
+            Some(tok) => format!("http://{selected_ip}:{server_port}/?token={tok}"),
+            None => format!("http://{selected_ip}:{server_port}"),
+        };
         let target = *self.state.target_language.read();
         let asr_profile = *self.state.asr_profile.read();
         let translator_profile = *self.state.translator_profile.read();
@@ -706,6 +737,7 @@ impl LivePipeline {
             server_port,
             selected_ip,
             join_url,
+            token_required,
             audience_count,
             active_asr_provider: self.state.active_asr_provider.read().clone(),
             active_llm_backend: self.state.active_llm_backend.read().clone(),

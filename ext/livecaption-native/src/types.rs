@@ -356,6 +356,7 @@ pub struct EngineSnapshot {
     pub server_port: u16,
     pub selected_ip: String,
     pub join_url: String,
+    pub token_required: bool,
     pub audience_count: usize,
     pub active_asr_provider: String,
     pub active_llm_backend: String,

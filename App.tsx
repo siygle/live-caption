@@ -59,6 +59,7 @@ const DEFAULT_SNAPSHOT: EngineSnapshot = {
   server_port: 8765,
   selected_ip: "127.0.0.1",
   join_url: "http://127.0.0.1:8765",
+  token_required: true,
   audience_count: 0,
   active_asr_provider: "auto",
   active_llm_backend: "auto",
@@ -350,6 +351,25 @@ function App() {
     engine.selectLanIp(ip);
     qrMatrix.set(safeParseJson(engine.getQrMatrixJson(), null));
     showToast(`已更新 QR Code 區網 IP：${ip}`);
+    refreshLive();
+  };
+
+  const toggleTokenProtection = () => {
+    const next = !snapshot().token_required;
+    engine.setTokenRequired(next);
+    qrMatrix.set(safeParseJson(engine.getQrMatrixJson(), null));
+    showToast(
+      next
+        ? "已啟用 QR 隨機存取權杖保護（僅掃碼可觀看字幕）"
+        : "已切換為公開免權杖模式（同 Wi-Fi 輸入 IP 即可觀看）",
+    );
+    refreshLive();
+  };
+
+  const rotateToken = () => {
+    engine.rotateAccessToken();
+    qrMatrix.set(safeParseJson(engine.getQrMatrixJson(), null));
+    showToast("已重新產生新的隨機存取權杖並更新 QR Code");
     refreshLive();
   };
 
@@ -800,6 +820,30 @@ function App() {
                       瀏覽器預覽
                     </Text>
                   </InteractiveButton>
+                </View>
+
+                <View style={{ flexDirection: "row", gap: 6, width: "100%" }}>
+                  <InteractiveButton
+                    variant="chip"
+                    selected={snapshot().token_required}
+                    style={{ flex: 1, alignItems: "center" }}
+                    onPress={toggleTokenProtection}
+                  >
+                    <Text style={{ color: "#f8fafc", fontSize: 11, fontWeight: "700" }}>
+                      {snapshot().token_required ? "🔒 權杖保護：開" : "🔓 公開免權杖"}
+                    </Text>
+                  </InteractiveButton>
+                  <If when={snapshot().token_required}>
+                    <InteractiveButton
+                      variant="chip"
+                      style={{ alignItems: "center" }}
+                      onPress={rotateToken}
+                    >
+                      <Text style={{ color: "#f8fafc", fontSize: 11, fontWeight: "600" }}>
+                        換新權杖
+                      </Text>
+                    </InteractiveButton>
+                  </If>
                 </View>
 
                 <If when={interfaces().length > 1}>

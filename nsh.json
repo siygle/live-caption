@@ -1,6 +1,6 @@
 {
   "name": "LiveCaption",
-  "id": "com.example.livecaption",
+  "id": "io.github.siygle.livecaption",
   "version": "1.0.1",
   "build": 2,
   "dependencies": {
