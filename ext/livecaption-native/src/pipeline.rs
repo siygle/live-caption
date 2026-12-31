@@ -1,13 +1,15 @@
 use crate::asr::EmbeddedAsrEngine;
 use crate::audio::{AudioCaptureHandle, decode_media_file_to_16k_mono, list_input_devices};
+use crate::church::{apply_church_corrections, build_asr_hotwords};
 use crate::hardware::detect_hardware;
 use crate::models::ModelManager;
 use crate::qr::encode_qr_matrix;
 use crate::server::{BroadcastEvent, CaptionBroadcastServer, list_lan_interfaces};
-use crate::translator::EmbeddedTranslator;
+use crate::translator::{EmbeddedTranslator, TranslatorSession};
 use crate::types::{
-    AsrProfile, AudioDeviceInfo, CaptionEntry, ComputePreference, EngineSnapshot, HardwareReport,
-    ModelStatus, NetworkInterfaceInfo, QrMatrixPayload, TargetLanguage, TranslatorProfile,
+    AsrProfile, AudioDeviceInfo, CaptionEntry, ChurchProfile, ComputePreference, EngineSnapshot,
+    HardwareReport, LatencyMode, ModelStatus, NetworkInterfaceInfo, QrMatrixPayload,
+    SermonSettings, TargetLanguage, TranslatorProfile,
 };
 use crate::vad::SpeechSegmenter;
 use anyhow::Result;
@@ -35,11 +37,24 @@ struct SharedState {
     asr_profile: RwLock<AsrProfile>,
     translator_profile: RwLock<TranslatorProfile>,
     compute_pref: RwLock<ComputePreference>,
+    latency_mode: RwLock<LatencyMode>,
+    sermon_settings: RwLock<SermonSettings>,
     selected_device: RwLock<Option<String>>,
     selected_ip: RwLock<String>,
     active_asr_provider: RwLock<String>,
     active_llm_backend: RwLock<String>,
     captions: Arc<RwLock<VecDeque<CaptionEntry>>>,
+}
+
+/// 傳遞給獨立 LLM 執行緒的第二階段校正與翻譯工作
+struct LlmJob {
+    id: u64,
+    timestamp: String,
+    original: String,
+    target: TargetLanguage,
+    sermon: SermonSettings,
+    asr_provider: String,
+    started: Instant,
 }
 
 /// 整個即時語音辨識、內嵌翻譯與 Wi-Fi 廣播系統的核心協調器
@@ -88,6 +103,8 @@ impl LivePipeline {
             asr_profile: RwLock::new(default_asr),
             translator_profile: RwLock::new(default_translator),
             compute_pref: RwLock::new(ComputePreference::Auto),
+            latency_mode: RwLock::new(LatencyMode::LowLatency),
+            sermon_settings: RwLock::new(SermonSettings::default()),
             selected_device: RwLock::new(default_device),
             selected_ip: RwLock::new(default_ip),
             active_asr_provider: RwLock::new(hw.asr_provider),
@@ -194,6 +211,22 @@ impl LivePipeline {
         *self.state.active_llm_backend.write() = hw.llm_backend;
     }
 
+    pub fn set_latency_mode(&self, code: &str) {
+        *self.state.latency_mode.write() = LatencyMode::from_code(code);
+    }
+
+    pub fn set_church_profile(&self, code: &str) {
+        self.state.sermon_settings.write().profile = ChurchProfile::from_code(code);
+    }
+
+    pub fn set_sermon_context(&self, text: String) {
+        self.state.sermon_settings.write().sermon_context = text.trim().to_string();
+    }
+
+    pub fn set_custom_terms(&self, text: String) {
+        self.state.sermon_settings.write().custom_terms = text.trim().to_string();
+    }
+
     pub fn restart_server(&self, port: u16) -> Result<()> {
         let mut guard = self.server.lock();
         if let Some(mut old) = guard.take() {
@@ -225,7 +258,7 @@ impl LivePipeline {
         encode_qr_matrix(&self.join_url())
     }
 
-    /// 開始即時收音、辨識、翻譯與字幕廣播
+    /// 開始即時收音、辨識、翻譯與字幕廣播（ASR 與 LLM 雙執行緒並行 + 兩階段漸進推送）
     pub fn start(&self) -> Result<()> {
         if self.state.running.load(Ordering::Relaxed) {
             return Ok(());
@@ -269,7 +302,7 @@ impl LivePipeline {
         let models = self.models.clone();
         let stop_flag = self.worker_stop_flag.clone();
 
-        // 透過 unbounded channel 將推論完成字幕即時回傳至非同步廣播任務
+        // 透過 unbounded channel 將推論完成（含草稿與完稿）字幕即時回傳至非同步廣播任務
         let (caption_tx, mut caption_rx) = mpsc::unbounded_channel::<CaptionEntry>();
 
         let state_for_broadcaster = state.clone();
@@ -277,20 +310,35 @@ impl LivePipeline {
         self.runtime.spawn(async move {
             while let Some(entry) = caption_rx.recv().await {
                 let srv_guard = server_for_broadcaster.lock();
-                push_and_broadcast(&state_for_broadcaster, srv_guard.as_ref(), entry);
+                upsert_and_broadcast(&state_for_broadcaster, srv_guard.as_ref(), entry);
             }
         });
 
-        // 啟動背景 AI 推論執行緒（載入本地 ASR + 內嵌翻譯 GGUF）
+        // 獨立的 LLM 校正／翻譯執行緒（常駐 LlamaContext + System Prompt KV-Cache，與 ASR 並行運作）
+        let (llm_tx, llm_rx) = std::sync::mpsc::sync_channel::<LlmJob>(16);
+        let llm_models = models.clone();
+        let llm_state = state.clone();
+        let llm_caption_tx = caption_tx.clone();
+        std::thread::Builder::new()
+            .name("livecaption-llm".to_string())
+            .spawn(move || {
+                run_llm_worker(llm_rx, llm_models, llm_state, llm_caption_tx);
+            })?;
+
+        // 獨立的 VAD + ASR 辨識執行緒（出字立刻推送第一階段草稿，並排程給 LLM 執行緒並行校正）
         let state_for_worker = state.clone();
         std::thread::Builder::new()
-            .name("livecaption-ai".to_string())
+            .name("livecaption-asr".to_string())
             .spawn(move || {
                 let pref = *state_for_worker.compute_pref.read();
                 let profile = *state_for_worker.asr_profile.read();
-                let mut segmenter = SpeechSegmenter::new(&models.silero_vad_path());
+                let latency_mode = *state_for_worker.latency_mode.read();
+                let sermon_init = state_for_worker.sermon_settings.read().clone();
+                let init_hotwords = build_asr_hotwords(&sermon_init);
 
-                let asr = match EmbeddedAsrEngine::load(&models, profile, pref) {
+                let mut segmenter = SpeechSegmenter::new(&models.silero_vad_path(), latency_mode);
+
+                let mut asr = match EmbeddedAsrEngine::load(&models, profile, pref, init_hotwords) {
                     Ok(engine) => {
                         *state_for_worker.active_asr_provider.write() =
                             engine.active_provider().to_string();
@@ -298,31 +346,13 @@ impl LivePipeline {
                     }
                     Err(err) => {
                         *state_for_worker.last_error.write() = Some(err.to_string());
-                        *state_for_worker.status_text.write() =
-                            format!("收音監測中（{}）· 尚未載入 ASR 模型", segmenter.backend_name());
+                        *state_for_worker.status_text.write() = format!(
+                            "收音監測中（{}）· 尚未載入 ASR 模型",
+                            segmenter.backend_name()
+                        );
                         None
                     }
                 };
-
-                let mut translator: Option<EmbeddedTranslator> = None;
-                let target_now = *state_for_worker.target_language.read();
-                let tr_profile = *state_for_worker.translator_profile.read();
-                if target_now != TargetLanguage::Passthrough {
-                    match EmbeddedTranslator::load(&models, tr_profile, pref) {
-                        Ok(tr) => {
-                            *state_for_worker.active_llm_backend.write() =
-                                tr.active_backend().to_string();
-                            translator = Some(tr);
-                        }
-                        Err(err) => {
-                            *state_for_worker.active_llm_backend.write() =
-                                "未載入（將原語直出）".to_string();
-                            if state_for_worker.last_error.read().is_none() {
-                                *state_for_worker.last_error.write() = Some(err.to_string());
-                            }
-                        }
-                    }
-                }
 
                 if asr.is_some() {
                     *state_for_worker.status_text.write() = format!(
@@ -333,6 +363,23 @@ impl LivePipeline {
                 }
 
                 while !stop_flag.load(Ordering::Relaxed) {
+                    // 支援執途中即時切換 VAD 切句模式（低延遲 <-> 長句精準）
+                    let desired_latency = *state_for_worker.latency_mode.read();
+                    if segmenter.mode() != desired_latency {
+                        segmenter =
+                            SpeechSegmenter::new(&models.silero_vad_path(), desired_latency);
+                        if asr.is_some() {
+                            *state_for_worker.status_text.write() = format!(
+                                "即時收音辨識中（{} · {}）",
+                                resolved_device,
+                                segmenter.backend_name()
+                            );
+                        }
+                    }
+
+                    // 若使用 Qwen3-ASR 且講道熱詞變更，於靜默空檔自動刷新熱詞設定
+                    refresh_asr_hotwords_if_needed(&mut asr, &models, &state_for_worker);
+
                     match audio_rx.blocking_recv() {
                         Some(samples) => {
                             let (speech, segments) = segmenter.push(&samples);
@@ -341,13 +388,12 @@ impl LivePipeline {
                                 .store(speech, Ordering::Relaxed);
 
                             for seg in segments {
-                                process_segment(
+                                dispatch_asr_segment(
                                     &seg,
                                     asr.as_ref(),
-                                    &mut translator,
-                                    &models,
                                     &state_for_worker,
                                     &caption_tx,
+                                    &llm_tx,
                                 );
                             }
                         }
@@ -357,15 +403,17 @@ impl LivePipeline {
 
                 // 停止前沖出最後一句
                 for seg in segmenter.flush() {
-                    process_segment(
+                    dispatch_asr_segment(
                         &seg,
                         asr.as_ref(),
-                        &mut translator,
-                        &models,
                         &state_for_worker,
                         &caption_tx,
+                        &llm_tx,
                     );
                 }
+
+                // 結束前關閉 llm_tx，讓 LLM 執行緒把最後一句完稿處理完再平滑結束
+                drop(llm_tx);
 
                 state_for_worker
                     .speech_detected
@@ -378,7 +426,7 @@ impl LivePipeline {
         Ok(())
     }
 
-    /// 匯入本機影片或音訊檔（.mp4 / .mov / .mp3 / .m4a / .wav）直接送入即時辨識＋翻譯管線測試
+    /// 匯入本機影片或音訊檔（.mp4 / .mov / .mp3 / .m4a / .wav）直接送入雙執行緒即時管線測試
     pub fn analyze_media_file(&self, file_path: String) -> Result<()> {
         if self.state.running.load(Ordering::Relaxed) {
             self.stop();
@@ -403,7 +451,7 @@ impl LivePipeline {
         self.runtime.spawn(async move {
             while let Some(entry) = caption_rx.recv().await {
                 let srv_guard = server_for_broadcaster.lock();
-                push_and_broadcast(&state_for_broadcaster, srv_guard.as_ref(), entry);
+                upsert_and_broadcast(&state_for_broadcaster, srv_guard.as_ref(), entry);
             }
         });
 
@@ -431,9 +479,13 @@ impl LivePipeline {
 
                 let pref = *state.compute_pref.read();
                 let profile = *state.asr_profile.read();
-                let mut segmenter = SpeechSegmenter::new(&models.silero_vad_path());
+                let latency_mode = *state.latency_mode.read();
+                let sermon_init = state.sermon_settings.read().clone();
+                let init_hotwords = build_asr_hotwords(&sermon_init);
 
-                let asr = match EmbeddedAsrEngine::load(&models, profile, pref) {
+                let mut segmenter = SpeechSegmenter::new(&models.silero_vad_path(), latency_mode);
+
+                let asr = match EmbeddedAsrEngine::load(&models, profile, pref, init_hotwords) {
                     Ok(engine) => {
                         *state.active_asr_provider.write() =
                             engine.active_provider().to_string();
@@ -447,20 +499,17 @@ impl LivePipeline {
                     }
                 };
 
-                let mut translator: Option<EmbeddedTranslator> = None;
-                let tr_profile = *state.translator_profile.read();
-                if *state.target_language.read() != TargetLanguage::Passthrough {
-                    match EmbeddedTranslator::load(&models, tr_profile, pref) {
-                        Ok(tr) => {
-                            *state.active_llm_backend.write() = tr.active_backend().to_string();
-                            translator = Some(tr);
-                        }
-                        Err(err) => {
-                            *state.active_llm_backend.write() = "未載入（將原語直出）".to_string();
-                            *state.last_error.write() = Some(err.to_string());
-                        }
-                    }
-                }
+                // 檔案測試同樣啟用獨立 LLM 並行執行緒＋兩階段漸進推送
+                let (llm_tx, llm_rx) = std::sync::mpsc::sync_channel::<LlmJob>(32);
+                let llm_models = models.clone();
+                let llm_state = state.clone();
+                let llm_caption_tx = caption_tx.clone();
+                let llm_handle = std::thread::Builder::new()
+                    .name("livecaption-file-llm".to_string())
+                    .spawn(move || {
+                        run_llm_worker(llm_rx, llm_models, llm_state, llm_caption_tx);
+                    })
+                    .ok();
 
                 let total_chunks = samples.len().div_ceil(1600).max(1);
                 for (idx, chunk) in samples.chunks(1600).enumerate() {
@@ -475,9 +524,8 @@ impl LivePipeline {
                         .store(display_level.to_bits(), Ordering::Relaxed);
 
                     let pct = ((idx + 1) * 100 / total_chunks).min(100);
-                    *state.status_text.write() = format!(
-                        "正在辨識測試檔案：{file_name}（{pct}%）"
-                    );
+                    *state.status_text.write() =
+                        format!("正在辨識測試檔案：{file_name}（{pct}%）");
 
                     let (speech, segments) = segmenter.push(chunk);
                     state.speech_detected.store(speech, Ordering::Relaxed);
@@ -486,28 +534,22 @@ impl LivePipeline {
                         if stop_flag.load(Ordering::Relaxed) {
                             break;
                         }
-                        process_segment(
-                            &seg,
-                            Some(&asr),
-                            &mut translator,
-                            &models,
-                            &state,
-                            &caption_tx,
-                        );
+                        dispatch_asr_segment(&seg, Some(&asr), &state, &caption_tx, &llm_tx);
                     }
                 }
 
                 if !stop_flag.load(Ordering::Relaxed) {
                     for seg in segmenter.flush() {
-                        process_segment(
-                            &seg,
-                            Some(&asr),
-                            &mut translator,
-                            &models,
-                            &state,
-                            &caption_tx,
-                        );
+                        dispatch_asr_segment(&seg, Some(&asr), &state, &caption_tx, &llm_tx);
                     }
+                }
+
+                drop(llm_tx);
+                if let Some(handle) = llm_handle {
+                    let _ = handle.join();
+                }
+
+                if !stop_flag.load(Ordering::Relaxed) {
                     *state.status_text.write() =
                         format!("檔案測試完成：{file_name}（共 {duration_sec:.1} 秒）");
                 } else {
@@ -547,17 +589,19 @@ impl LivePipeline {
     /// 推送一筆測試字幕（可於下載模型前先驗證手機掃 QR Code 與即時同步效果）
     pub fn push_test_caption(&self, original: &str, translated: &str) -> CaptionEntry {
         let target = *self.state.target_language.read();
+        let sermon = self.state.sermon_settings.read().clone();
         let entry = CaptionEntry {
             id: self.state.next_caption_id.fetch_add(1, Ordering::Relaxed),
             timestamp: Local::now().format("%H:%M:%S").to_string(),
             original: original.to_string(),
-            translated: translated.to_string(),
+            translated: apply_church_corrections(translated, &sermon),
             target_language: target.code().to_string(),
             target_label: target.label().to_string(),
             latency_ms: 0,
             backend_note: "測試推播".to_string(),
+            is_final: true,
         };
-        push_and_broadcast(&self.state, self.server.lock().as_ref(), entry.clone());
+        upsert_and_broadcast(&self.state, self.server.lock().as_ref(), entry.clone());
         entry
     }
 
@@ -572,6 +616,8 @@ impl LivePipeline {
         let target = *self.state.target_language.read();
         let asr_profile = *self.state.asr_profile.read();
         let translator_profile = *self.state.translator_profile.read();
+        let latency_mode = *self.state.latency_mode.read();
+        let sermon = self.state.sermon_settings.read().clone();
         let asr_ready = self.models.is_asr_installed(asr_profile);
         let translator_ready = self.models.find_translator_gguf(translator_profile).is_some();
         let captions: Vec<CaptionEntry> = self.state.captions.read().iter().cloned().collect();
@@ -603,6 +649,12 @@ impl LivePipeline {
             audience_count,
             active_asr_provider: self.state.active_asr_provider.read().clone(),
             active_llm_backend: self.state.active_llm_backend.read().clone(),
+            latency_mode: latency_mode.code().to_string(),
+            latency_label: latency_mode.label().to_string(),
+            church_profile: sermon.profile.code().to_string(),
+            church_label: sermon.profile.label().to_string(),
+            sermon_context: sermon.sermon_context,
+            custom_terms: sermon.custom_terms,
             models_dir: self.models.root_dir().to_string_lossy().into_owned(),
             captions,
             total_captions: total,
@@ -619,37 +671,65 @@ impl Drop for LivePipeline {
     }
 }
 
-fn push_and_broadcast(
+/// 依字幕 ID 原地更新（支援兩階段草稿 → 完稿替換）或新增並即時廣播至所有觀眾手機
+fn upsert_and_broadcast(
     state: &SharedState,
     server: Option<&CaptionBroadcastServer>,
     entry: CaptionEntry,
 ) {
     {
         let mut guard = state.captions.write();
-        if guard.len() >= MAX_HISTORY {
-            guard.pop_front();
+        if let Some(existing) = guard.iter_mut().rev().find(|c| c.id == entry.id) {
+            *existing = entry.clone();
+        } else {
+            if guard.len() >= MAX_HISTORY {
+                guard.pop_front();
+            }
+            guard.push_back(entry.clone());
         }
-        guard.push_back(entry.clone());
     }
     if let Some(srv) = server {
         srv.broadcast(&BroadcastEvent::Caption { entry });
     }
 }
 
-fn process_segment(
-    seg: &[f32],
-    asr: Option<&EmbeddedAsrEngine>,
-    translator: &mut Option<EmbeddedTranslator>,
+fn refresh_asr_hotwords_if_needed(
+    asr: &mut Option<EmbeddedAsrEngine>,
     models: &ModelManager,
     state: &SharedState,
+) {
+    let Some(engine) = asr.as_ref() else {
+        return;
+    };
+    if !engine.supports_hotwords() {
+        return;
+    }
+    let desired_hw = build_asr_hotwords(&state.sermon_settings.read());
+    if engine.hotwords() == desired_hw.as_deref() {
+        return;
+    }
+    let profile = engine.profile();
+    let pref = *state.compute_pref.read();
+    if let Ok(reloaded) = EmbeddedAsrEngine::load(models, profile, pref, desired_hw) {
+        *state.active_asr_provider.write() = reloaded.active_provider().to_string();
+        *asr = Some(reloaded);
+    }
+}
+
+/// 第一階段（ASR 執行緒）：完成辨識後立刻送出草稿字幕，並將校正翻譯任務交給獨立 LLM 執行緒
+fn dispatch_asr_segment(
+    seg: &[f32],
+    asr: Option<&EmbeddedAsrEngine>,
+    state: &SharedState,
     caption_tx: &mpsc::UnboundedSender<CaptionEntry>,
+    llm_tx: &std::sync::mpsc::SyncSender<LlmJob>,
 ) {
     let Some(asr_engine) = asr else {
         return;
     };
 
     let started = Instant::now();
-    let original = match asr_engine.transcribe(seg) {
+    let raw_text = match asr_engine.transcribe(seg) {
         Ok(t) if !t.trim().is_empty() => t,
         Ok(_) => return,
         Err(err) => {
@@ -659,47 +739,205 @@ fn process_segment(
     };
 
     let target = *state.target_language.read();
-    let pref = *state.compute_pref.read();
-    let tr_profile = *state.translator_profile.read();
+    let sermon = state.sermon_settings.read().clone();
+    let corrected_asr = apply_church_corrections(&raw_text, &sermon);
+    let asr_ms = started.elapsed().as_millis() as u64;
+    let id = state.next_caption_id.fetch_add(1, Ordering::Relaxed);
+    let timestamp = Local::now().format("%H:%M:%S").to_string();
+    let asr_provider = asr_engine.active_provider().to_string();
 
-    // 若使用者執行途中從「純辨識」切換到翻譯模式，按需載入內嵌 GGUF 翻譯模型
-    if target != TargetLanguage::Passthrough && translator.is_none() {
-        if let Ok(tr) = EmbeddedTranslator::load(models, tr_profile, pref) {
-            *state.active_llm_backend.write() = tr.active_backend().to_string();
-            *translator = Some(tr);
+    if target == TargetLanguage::Passthrough {
+        let entry = CaptionEntry {
+            id,
+            timestamp,
+            original: corrected_asr.clone(),
+            translated: corrected_asr,
+            target_language: target.code().to_string(),
+            target_label: target.label().to_string(),
+            latency_ms: asr_ms,
+            backend_note: format!("ASR: {asr_provider}"),
+            is_final: true,
+        };
+        let _ = caption_tx.send(entry);
+        return;
+    }
+
+    // 階段 1：立刻推播 ASR 初稿（讓現場觀眾與主控台免等 LLM 就先看到文字）
+    let draft_entry = CaptionEntry {
+        id,
+        timestamp: timestamp.clone(),
+        original: corrected_asr.clone(),
+        translated: corrected_asr.clone(),
+        target_language: target.code().to_string(),
+        target_label: target.label().to_string(),
+        latency_ms: asr_ms,
+        backend_note: format!("即時初稿（校正翻譯中…）· {asr_provider}"),
+        is_final: false,
+    };
+    let _ = caption_tx.send(draft_entry);
+
+    // 階段 2：送入背景 LLM 執行緒並行處理（不卡住下一句語音辨識）
+    let job = LlmJob {
+        id,
+        timestamp,
+        original: corrected_asr,
+        target,
+        sermon,
+        asr_provider,
+        started,
+    };
+    let _ = llm_tx.send(job);
+}
+
+/// 獨立 LLM 執行緒：常駐 `LlamaContext` 並重用 System Prompt KV-Cache，完成後原地更新字幕
+fn run_llm_worker(
+    llm_rx: std::sync::mpsc::Receiver<LlmJob>,
+    models: ModelManager,
+    state: Arc<SharedState>,
+    caption_tx: mpsc::UnboundedSender<CaptionEntry>,
+) {
+    let mut loaded: Option<(TranslatorProfile, ComputePreference, EmbeddedTranslator)> = None;
+
+    // 若一開始就非純辨識模式，先預載翻譯模型（避免第一句額外花時間載入 GGUF）
+    if *state.target_language.read() != TargetLanguage::Passthrough {
+        let pref = *state.compute_pref.read();
+        let tr_profile = *state.translator_profile.read();
+        match EmbeddedTranslator::load(&models, tr_profile, pref) {
+            Ok(tr) => {
+                *state.active_llm_backend.write() = tr.active_backend().to_string();
+                loaded = Some((tr_profile, pref, tr));
+            }
+            Err(err) => {
+                *state.active_llm_backend.write() = "未載入（將原語直出）".to_string();
+                if state.last_error.read().is_none() {
+                    *state.last_error.write() = Some(err.to_string());
+                }
+            }
         }
     }
 
-    let (translated, backend_note) = if target == TargetLanguage::Passthrough {
-        (original.clone(), format!("ASR: {}", asr_engine.active_provider()))
-    } else if let Some(tr) = translator.as_mut() {
-        match tr.translate(&original, target) {
-            Ok(out) => (
-                out,
-                format!("{} + {}", asr_engine.active_provider(), tr.active_backend()),
-            ),
-            Err(err) => {
-                *state.last_error.write() = Some(format!("即時翻譯錯誤（已回退原語）：{err}"));
-                (original.clone(), "翻譯異常（原語回退）".to_string())
+    let mut pending_job: Option<LlmJob> = None;
+
+    loop {
+        let first_job = match pending_job.take() {
+            Some(j) => j,
+            None => match llm_rx.recv() {
+                Ok(j) => j,
+                Err(_) => break,
+            },
+        };
+
+        let pref = *state.compute_pref.read();
+        let tr_profile = *state.translator_profile.read();
+
+        let need_reload = match &loaded {
+            Some((prof, cp, _)) => *prof != tr_profile || *cp != pref,
+            None => true,
+        };
+
+        if need_reload {
+            match EmbeddedTranslator::load(&models, tr_profile, pref) {
+                Ok(tr) => {
+                    *state.active_llm_backend.write() = tr.active_backend().to_string();
+                    loaded = Some((tr_profile, pref, tr));
+                }
+                Err(err) => {
+                    *state.active_llm_backend.write() = "未載入（將原語直出）".to_string();
+                    if state.last_error.read().is_none() {
+                        *state.last_error.write() = Some(err.to_string());
+                    }
+                    let note = format!("ASR: {}（未安裝翻譯模型）", first_job.asr_provider);
+                    let _ = caption_tx.send(finalize_fallback(first_job, note));
+                    continue;
+                }
             }
         }
-    } else {
-        (
-            original.clone(),
-            format!("ASR: {}（未安裝翻譯模型）", asr_engine.active_provider()),
-        )
+
+        let (_, _, translator) = loaded.as_ref().expect("translator just loaded");
+        let mut session = match translator.start_session() {
+            Ok(s) => s,
+            Err(err) => {
+                *state.last_error.write() = Some(format!("翻譯工作階段初始化失敗：{err}"));
+                let _ = caption_tx.send(finalize_fallback(
+                    first_job,
+                    "翻譯初始化異常（原語回退）".to_string(),
+                ));
+                continue;
+            }
+        };
+
+        let mut current = Some(first_job);
+        while let Some(job) = current.take() {
+            let now_pref = *state.compute_pref.read();
+            let now_prof = *state.translator_profile.read();
+            if now_prof != tr_profile || now_pref != pref {
+                pending_job = Some(job);
+                break;
+            }
+
+            run_single_llm_job(job, &mut session, &state, &caption_tx);
+
+            match llm_rx.recv() {
+                Ok(next) => current = Some(next),
+                Err(_) => return,
+            }
+        }
+    }
+}
+
+fn run_single_llm_job(
+    job: LlmJob,
+    session: &mut TranslatorSession<'_>,
+    state: &SharedState,
+    caption_tx: &mpsc::UnboundedSender<CaptionEntry>,
+) {
+    let (translated, backend_note) = match session.translate(&job.original, job.target, &job.sermon)
+    {
+        Ok(out) => {
+            let sermon_tag = if job.sermon.profile.is_sermon_mode() {
+                " · 講道校正"
+            } else {
+                ""
+            };
+            (
+                out,
+                format!(
+                    "{} + {}{sermon_tag}",
+                    job.asr_provider,
+                    session.active_backend()
+                ),
+            )
+        }
+        Err(err) => {
+            *state.last_error.write() = Some(format!("即時翻譯錯誤（已回退原語）：{err}"));
+            (job.original.clone(), "翻譯異常（原語回退）".to_string())
+        }
     };
 
     let entry = CaptionEntry {
-        id: state.next_caption_id.fetch_add(1, Ordering::Relaxed),
-        timestamp: Local::now().format("%H:%M:%S").to_string(),
-        original,
+        id: job.id,
+        timestamp: job.timestamp,
+        original: job.original,
         translated,
-        target_language: target.code().to_string(),
-        target_label: target.label().to_string(),
-        latency_ms: started.elapsed().as_millis() as u64,
+        target_language: job.target.code().to_string(),
+        target_label: job.target.label().to_string(),
+        latency_ms: job.started.elapsed().as_millis() as u64,
         backend_note,
+        is_final: true,
     };
-
     let _ = caption_tx.send(entry);
+}
+
+fn finalize_fallback(job: LlmJob, note: String) -> CaptionEntry {
+    CaptionEntry {
+        id: job.id,
+        timestamp: job.timestamp,
+        original: job.original.clone(),
+        translated: job.original,
+        target_language: job.target.code().to_string(),
+        target_label: job.target.label().to_string(),
+        latency_ms: job.started.elapsed().as_millis() as u64,
+        backend_note: note,
+        is_final: true,
+    }
 }

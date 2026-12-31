@@ -129,6 +129,14 @@
       background: var(--surface-active);
       border-color: var(--accent);
     }
+    .card.draft {
+      border-style: dashed;
+      opacity: 0.9;
+    }
+    .badge.draft-badge {
+      border-color: var(--warn);
+      color: var(--warn);
+    }
     .meta {
       display: flex;
       align-items: center;
@@ -272,12 +280,13 @@
       }
       const html = entries.map((item, idx) => {
         const isLatest = idx === entries.length - 1;
+        const isDraft = item.is_final === false;
         const hasDiff = item.original && item.original.trim() !== item.translated.trim();
         return `
-          <article class="card ${isLatest ? "latest" : ""}">
+          <article class="card ${isLatest ? "latest" : ""} ${isDraft ? "draft" : ""}">
             <div class="meta">
               <span>${escapeHtml(item.timestamp)}</span>
-              <span class="badge">${escapeHtml(item.target_label || targetLabel)}</span>
+              <span class="badge ${isDraft ? "draft-badge" : ""}">${isDraft ? "即時初稿 · 校正中…" : escapeHtml(item.target_label || targetLabel)}</span>
             </div>
             <div class="translated">${escapeHtml(item.translated)}</div>
             ${showOriginal && hasDiff ? `<div class="original">原語：${escapeHtml(item.original)}</div>` : ""}
@@ -312,8 +321,13 @@
             setStatus("live", `已連線 · 目標語言：${targetLabel}`);
             render();
           } else if (msg.type === "caption" && msg.entry) {
-            entries.push(msg.entry);
-            if (entries.length > 200) entries.shift();
+            const idx = entries.findIndex((e) => e.id === msg.entry.id);
+            if (idx >= 0) {
+              entries[idx] = msg.entry;
+            } else {
+              entries.push(msg.entry);
+              if (entries.length > 200) entries.shift();
+            }
             render();
           } else if (msg.type === "target_changed") {
             targetLabel = msg.target_label || targetLabel;

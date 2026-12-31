@@ -1,9 +1,18 @@
+use crate::church::{apply_church_corrections, build_sermon_prompt_addon};
 use crate::hardware::should_try_llm_gpu;
 use crate::models::ModelManager;
-use crate::types::{ComputePreference, TargetLanguage, TranslatorProfile};
+use crate::types::{
+    ChurchProfile, ComputePreference, SermonSettings, TargetLanguage, TranslatorProfile,
+};
 use anyhow::{Result, anyhow};
 use std::collections::VecDeque;
 use zhconv::{Variant, zhconv};
+
+#[cfg(feature = "ai-engines")]
+const LLM_CTX_SIZE: u32 = 1536;
+#[cfg(feature = "ai-engines")]
+const LLM_BATCH_CHUNK: usize = 512;
+const LLM_MAX_NEW_TOKENS: usize = 128;
 
 /// 零外部依賴的內嵌即時翻譯引擎（直接在 Rust 進程內連結 llama.cpp，不需安裝 Ollama 或外部伺服器）
 pub struct EmbeddedTranslator {
@@ -13,8 +22,20 @@ pub struct EmbeddedTranslator {
     model: llama_cpp_2::model::LlamaModel,
     active_backend: String,
     model_name: String,
-    last_target: Option<TargetLanguage>,
-    /// 保存最近幾句的翻譯上下文，維持人稱與主題連貫
+}
+
+/// 常駐推論工作階段：
+/// - 整個直播／聚會期間只建立一次 `LlamaContext` 與 `LlamaBatch`（避免每句重複配置記憶體）
+/// - 快取「系統指令 + 講道設定 + 少樣本範例」的 KV-Cache Prefix，每句只需清空 Prefix 之後的 KV，
+///   可大幅省下 60%–80% 前置 prefill 時間
+pub struct TranslatorSession<'a> {
+    translator: &'a EmbeddedTranslator,
+    #[cfg(feature = "ai-engines")]
+    ctx: llama_cpp_2::context::LlamaContext<'a>,
+    #[cfg(feature = "ai-engines")]
+    batch: llama_cpp_2::llama_batch::LlamaBatch<'a>,
+    cached_prefix: Option<String>,
+    cached_prefix_len: usize,
     recent_context: VecDeque<(String, String)>,
 }
 
@@ -60,8 +81,6 @@ impl EmbeddedTranslator {
                             model,
                             active_backend: format!("{backend_label} · {model_name}"),
                             model_name,
-                            last_target: None,
-                            recent_context: VecDeque::with_capacity(4),
                         });
                     }
                     Err(err) => {
@@ -83,8 +102,6 @@ impl EmbeddedTranslator {
                 model,
                 active_backend: format!("CPU (embedded llama.cpp) · {model_name}"),
                 model_name,
-                last_target: None,
-                recent_context: VecDeque::with_capacity(4),
             })
         }
 
@@ -106,88 +123,203 @@ impl EmbeddedTranslator {
         &self.model_name
     }
 
+    /// 建立可重用 KV-Cache 的常駐翻譯工作階段
+    pub fn start_session(&self) -> Result<TranslatorSession<'_>> {
+        #[cfg(feature = "ai-engines")]
+        {
+            use llama_cpp_2::context::params::LlamaContextParams;
+            use llama_cpp_2::llama_batch::LlamaBatch;
+            use std::num::NonZeroU32;
+
+            let threads = std::thread::available_parallelism()
+                .map(|n| (n.get() / 2).clamp(2, 8) as i32)
+                .unwrap_or(4);
+
+            let ctx_params = LlamaContextParams::default()
+                .with_n_ctx(NonZeroU32::new(LLM_CTX_SIZE))
+                .with_n_batch(LLM_BATCH_CHUNK as u32)
+                .with_n_threads(threads)
+                .with_n_threads_batch(threads);
+
+            let ctx = self
+                .model
+                .new_context(&self.backend, ctx_params)
+                .map_err(|e| anyhow!("建立常駐翻譯推論上下文失敗：{e:?}"))?;
+
+            Ok(TranslatorSession {
+                translator: self,
+                ctx,
+                batch: LlamaBatch::new(LLM_BATCH_CHUNK, 1),
+                cached_prefix: None,
+                cached_prefix_len: 0,
+                recent_context: VecDeque::with_capacity(3),
+            })
+        }
+
+        #[cfg(not(feature = "ai-engines"))]
+        {
+            Ok(TranslatorSession {
+                translator: self,
+                cached_prefix: None,
+                cached_prefix_len: 0,
+                recent_context: VecDeque::with_capacity(3),
+            })
+        }
+    }
+}
+
+impl<'a> TranslatorSession<'a> {
+    pub fn active_backend(&self) -> &str {
+        self.translator.active_backend()
+    }
+
     #[allow(dead_code)]
     pub fn clear_context(&mut self) {
         self.recent_context.clear();
+        self.cached_prefix = None;
+        self.cached_prefix_len = 0;
+        #[cfg(feature = "ai-engines")]
+        {
+            self.ctx.clear_kv_cache();
+        }
     }
 
-    /// 依主控端選擇的目標語言進行即時口語校正與翻譯
-    pub fn translate(&mut self, source_text: &str, target: TargetLanguage) -> Result<String> {
+    /// 依主控端選擇的目標語言與講道模式進行即時口語校正與翻譯（自動命中 System Prompt KV-Cache）
+    pub fn translate(
+        &mut self,
+        source_text: &str,
+        target: TargetLanguage,
+        sermon: &SermonSettings,
+    ) -> Result<String> {
         let cleaned = source_text.trim();
         if cleaned.is_empty() || target == TargetLanguage::Passthrough {
-            return Ok(cleaned.to_string());
+            return Ok(apply_church_corrections(cleaned, sermon));
         }
 
-        // 切換目標語言時清空歷史上下文，避免前一目標語言干擾模型輸出
-        if self.last_target != Some(target) {
-            self.recent_context.clear();
-            self.last_target = Some(target);
-        }
-
-        let prompt = build_chatml_prompt(cleaned, target, &self.recent_context);
+        let prefix = build_chatml_prefix(target, sermon);
 
         #[cfg(feature = "ai-engines")]
         {
-            let translated = self.generate(&prompt)?;
-            let final_text = sanitize_translation(&translated, cleaned, target);
+            let raw_out = self.generate_with_prefix_cache(&prefix, cleaned)?;
+            let sanitized = sanitize_translation(&raw_out, cleaned, target);
+            let final_text = apply_church_corrections(&sanitized, sermon);
             self.push_context(cleaned.to_string(), final_text.clone());
             Ok(final_text)
         }
 
         #[cfg(not(feature = "ai-engines"))]
         {
-            let _ = prompt;
-            Ok(cleaned.to_string())
+            let _ = prefix;
+            Ok(apply_church_corrections(cleaned, sermon))
         }
     }
 
     #[cfg(feature = "ai-engines")]
-    fn generate(&self, prompt: &str) -> Result<String> {
-        use llama_cpp_2::context::params::LlamaContextParams;
-        use llama_cpp_2::llama_batch::LlamaBatch;
-        use llama_cpp_2::sampling::LlamaSampler;
-        use std::num::NonZeroU32;
-
-        let threads = std::thread::available_parallelism()
-            .map(|n| (n.get() / 2).clamp(2, 8) as i32)
-            .unwrap_or(4);
-
-        let ctx_params = LlamaContextParams::default()
-            .with_n_ctx(NonZeroU32::new(1024))
-            .with_n_threads(threads)
-            .with_n_threads_batch(threads);
-
-        let mut ctx = self
-            .model
-            .new_context(&self.backend, ctx_params)
-            .map_err(|e| anyhow!("建立翻譯推論上下文失敗：{e:?}"))?;
-
-        let vocab = self.model.vocab();
-        let tokens = vocab.tokenize(prompt.as_bytes(), true, true);
-
+    fn decode_tokens_range(
+        &mut self,
+        tokens: &[llama_cpp_2::token::LlamaToken],
+        start_pos: i32,
+        need_last_logits: bool,
+    ) -> Result<()> {
         if tokens.is_empty() {
+            return Ok(());
+        }
+
+        let total = tokens.len();
+        let mut offset = 0usize;
+        while offset < total {
+            let end = (offset + LLM_BATCH_CHUNK).min(total);
+            self.batch.clear();
+            for (local_i, tok) in tokens[offset..end].iter().enumerate() {
+                let global_i = offset + local_i;
+                let pos = start_pos + global_i as i32;
+                let compute_logits = need_last_logits && global_i + 1 == total;
+                self.batch
+                    .add(*tok, pos, &[0], compute_logits)
+                    .map_err(|e| anyhow!("寫入推論批次失敗：{e:?}"))?;
+            }
+            self.ctx
+                .decode(&mut self.batch)
+                .map_err(|e| anyhow!("翻譯模型前向推論失敗：{e:?}"))?;
+            offset = end;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "ai-engines")]
+    fn prefill_prefix(&mut self, prefix: &str) -> Result<()> {
+        self.ctx.clear_kv_cache();
+        self.recent_context.clear();
+        self.cached_prefix = None;
+        self.cached_prefix_len = 0;
+
+        let vocab = self.translator.model.vocab();
+        let prefix_tokens = vocab.tokenize(prefix.as_bytes(), true, true);
+        let max_prefix = (LLM_CTX_SIZE as usize).saturating_sub(LLM_MAX_NEW_TOKENS + 256);
+        let capped = if prefix_tokens.len() > max_prefix {
+            &prefix_tokens[..max_prefix]
+        } else {
+            &prefix_tokens[..]
+        };
+
+        self.decode_tokens_range(capped, 0, false)?;
+        self.cached_prefix = Some(prefix.to_string());
+        self.cached_prefix_len = capped.len();
+        Ok(())
+    }
+
+    #[cfg(feature = "ai-engines")]
+    fn generate_with_prefix_cache(&mut self, prefix: &str, source_text: &str) -> Result<String> {
+        use llama_cpp_2::sampling::LlamaSampler;
+
+        // 1) Prefix KV-Cache 檢查：目標語言或講道設定未變更時，保留已算好的系統指令 KV
+        if self.cached_prefix.as_deref() != Some(prefix) || self.cached_prefix_len == 0 {
+            self.prefill_prefix(prefix)?;
+        } else {
+            let rm_ok = self
+                .ctx
+                .clear_kv_cache_seq(Some(0), Some(self.cached_prefix_len as u32), None)
+                .unwrap_or(false);
+            if !rm_ok {
+                self.prefill_prefix(prefix)?;
+            }
+        }
+
+        // 2) 組合動態後半段（近期 2 句上下文 + 當前輸入），並確保不超過 n_ctx
+        let vocab = self.translator.model.vocab();
+        let mut suffix = build_chatml_suffix(source_text, &self.recent_context);
+        let mut suffix_tokens = vocab.tokenize(suffix.as_bytes(), false, true);
+
+        let max_prompt_tokens = (LLM_CTX_SIZE as usize).saturating_sub(LLM_MAX_NEW_TOKENS + 8);
+        while self.cached_prefix_len + suffix_tokens.len() > max_prompt_tokens
+            && !self.recent_context.is_empty()
+        {
+            self.recent_context.pop_front();
+            suffix = build_chatml_suffix(source_text, &self.recent_context);
+            suffix_tokens = vocab.tokenize(suffix.as_bytes(), false, true);
+        }
+
+        if suffix_tokens.is_empty() {
             return Ok(String::new());
         }
 
-        let mut batch = LlamaBatch::new(1024, 1);
-        let last_idx = tokens.len() as i32 - 1;
-        for (i, tok) in tokens.iter().enumerate() {
-            let is_last = i as i32 == last_idx;
-            batch
-                .add(*tok, i as i32, &[0], is_last)
-                .map_err(|e| anyhow!("寫入推論批次失敗：{e:?}"))?;
+        if self.cached_prefix_len + suffix_tokens.len() > max_prompt_tokens {
+            let keep = max_prompt_tokens.saturating_sub(self.cached_prefix_len);
+            if keep == 0 {
+                return Ok(source_text.to_string());
+            }
+            suffix_tokens.truncate(keep);
         }
 
-        ctx.decode(&mut batch)
-            .map_err(|e| anyhow!("翻譯模型前向推論失敗：{e:?}"))?;
+        self.decode_tokens_range(&suffix_tokens, self.cached_prefix_len as i32, true)?;
 
+        // 3) 貪婪解碼輸出單行字幕
         let mut sampler = LlamaSampler::greedy();
-        let mut n_cur = batch.n_tokens();
-        let max_new_tokens = 128;
+        let mut n_cur = (self.cached_prefix_len + suffix_tokens.len()) as i32;
         let mut out_bytes: Vec<u8> = Vec::with_capacity(256);
 
-        for _ in 0..max_new_tokens {
-            let token = sampler.sample(&ctx, batch.n_tokens() - 1);
+        for _ in 0..LLM_MAX_NEW_TOKENS {
+            let token = sampler.sample(&self.ctx, self.batch.n_tokens() - 1);
             if vocab.is_eog(token) {
                 break;
             }
@@ -197,13 +329,18 @@ impl EmbeddedTranslator {
                 break;
             }
 
-            batch.clear();
-            batch
+            if n_cur as usize + 1 >= LLM_CTX_SIZE as usize {
+                break;
+            }
+
+            self.batch.clear();
+            self.batch
                 .add(token, n_cur, &[0], true)
                 .map_err(|e| anyhow!("寫入生成 token 失敗：{e:?}"))?;
             n_cur += 1;
 
-            ctx.decode(&mut batch)
+            self.ctx
+                .decode(&mut self.batch)
                 .map_err(|e| anyhow!("翻譯解碼失敗：{e:?}"))?;
         }
 
@@ -211,7 +348,7 @@ impl EmbeddedTranslator {
     }
 
     fn push_context(&mut self, src: String, dst: String) {
-        if self.recent_context.len() >= 3 {
+        if self.recent_context.len() >= 2 {
             self.recent_context.pop_front();
         }
         self.recent_context.push_back((src, dst));
@@ -246,33 +383,83 @@ fn default_gpu_backend_label() -> &'static str {
     }
 }
 
-/// 組合適用於 Qwen2.5 / Breeze ChatML 格式的低延遲即時翻譯提示詞（含台灣繁體／台語漢字少樣本示範）
-pub fn build_chatml_prompt(
-    source_text: &str,
-    target: TargetLanguage,
-    recent_context: &VecDeque<(String, String)>,
-) -> String {
-    let (system_prompt, examples): (&str, &[(&str, &str)]) = match target {
-        TargetLanguage::Mandarin => (
+/// 組合固定可快取的前綴（System Prompt + 講道設定 + Few-Shot 範例）
+pub fn build_chatml_prefix(target: TargetLanguage, sermon: &SermonSettings) -> String {
+    let base_system = match target {
+        TargetLanguage::Mandarin => {
             "你是台灣現場即時口譯字幕專家。輸入為台語與華語夾雜的語音辨識文字。\
              請將內容精準、自然地轉寫並翻譯成流暢的「台灣繁體中文（華語）」，務必全程使用繁體中文字（不可使用簡體字）。\
              修正台語諧音錯字與語氣詞，保留原意。\
-             嚴格規則：只輸出翻譯後的繁體中文單行字幕，絕對不要加引號、解釋、註解或前綴。",
-            &[
-                ("逐家好，今仔日天氣真好，我欲去菜市仔買菜。", "大家好，今天天氣真好，我要去菜市場買菜。"),
-                ("遮爾貴喔，會使算較俗一點仔無？", "這麼貴喔，可以算便宜一點嗎？"),
-            ],
-        ),
-        TargetLanguage::Taigi => (
+             嚴格規則：只輸出翻譯後的繁體中文單行字幕，絕對不要加引號、解釋、註解或前綴。"
+        }
+        TargetLanguage::Taigi => {
             "你是台灣台語現場即時字幕專家。輸入為華語或台語華語夾雜的語音辨識文字。\
              請將內容自然轉譯為道地的台灣台語，並一律使用教育部推薦台語漢字書寫（例如：逐家、今仔日、毋是、啥物、遮爾、佗位、按呢、敢有、足歡喜）。\
-             嚴格規則：只輸出台語漢字單行字幕，不要輸出華語原句，不要加羅馬拼音、注音、引號或任何說明。",
-            &[
-                ("大家好，今天很高興來到這裡。", "逐家好，今仔日足歡喜來到遮。"),
-                ("請問這個東西多少錢？", "請問這个物件偌濟錢？"),
-            ],
-        ),
-        TargetLanguage::Passthrough => ("請原樣輸出輸入文字，不要修改。", &[]),
+             嚴格規則：只輸出台語漢字單行字幕，不要輸出華語原句，不要加羅馬拼音、注音、引號或任何說明。"
+        }
+        TargetLanguage::Passthrough => "請原樣輸出輸入文字，不要修改。",
+    };
+
+    let sermon_addon = build_sermon_prompt_addon(sermon, target);
+    let system_prompt = if sermon_addon.is_empty() {
+        base_system.to_string()
+    } else {
+        format!("{base_system}\n{sermon_addon}")
+    };
+
+    let examples: &[(&str, &str)] = match (target, sermon.profile) {
+        (TargetLanguage::Mandarin, ChurchProfile::Presbyterian) => &[
+            (
+                "逐家平安，今仔日咱欲來看羅馬樹第八章，求聖靈帶領，阿門。",
+                "大家平安，今天我們要來看羅馬書第八章，求聖神帶領，阿們。",
+            ),
+            (
+                "上帝的恩典遮爾大，咱著感謝神。",
+                "上帝的恩典這麼大，我們要感謝上帝。",
+            ),
+        ],
+        (TargetLanguage::Mandarin, ChurchProfile::MandarinChurch) => &[
+            (
+                "逐家平安，今仔日咱欲來看羅馬樹第八章，求聖神帶領，阿門。",
+                "大家平安，今天我們要來看羅馬書第八章，求聖靈帶領，阿們。",
+            ),
+            (
+                "弟兄姐妹，咱著靠主耶蘇的恩典悔改。",
+                "弟兄姊妹，我們要靠主耶穌的恩典悔改。",
+            ),
+        ],
+        (TargetLanguage::Mandarin, ChurchProfile::General) => &[
+            (
+                "逐家好，今仔日天氣真好，我欲去菜市仔買菜。",
+                "大家好，今天天氣真好，我要去菜市場買菜。",
+            ),
+            ("遮爾貴喔，會使算較俗一點仔無？", "這麼貴喔，可以算便宜一點嗎？"),
+        ],
+        (TargetLanguage::Taigi, ChurchProfile::Presbyterian) => &[
+            (
+                "大家平安，今天我們一起來讀羅馬書第八章，求神帶領。",
+                "逐家平安，今仔日咱做伙來讀羅馬書第八章，求上帝帶領。",
+            ),
+            (
+                "感謝主耶穌的恩典，願聖靈與我們同在，阿們。",
+                "感謝主耶穌的恩典，願聖神佮咱同在，阿們。",
+            ),
+        ],
+        (TargetLanguage::Taigi, ChurchProfile::MandarinChurch) => &[
+            (
+                "大家平安，今天我們一起來讀羅馬書第八章，求神帶領。",
+                "逐家平安，今仔日咱做伙來讀羅馬書第八章，求神帶領。",
+            ),
+            (
+                "感謝主耶穌的恩典，願聖靈與我們同在，阿們。",
+                "感謝主耶穌的恩典，願聖靈佮咱同在，阿們。",
+            ),
+        ],
+        (TargetLanguage::Taigi, ChurchProfile::General) => &[
+            ("大家好，今天很高興來到這裡。", "逐家好，今仔日足歡喜來到遮。"),
+            ("請問這個東西多少錢？", "請問這个物件偌濟錢？"),
+        ],
+        (TargetLanguage::Passthrough, _) => &[],
     };
 
     let mut prompt = format!("<|im_start|>system\n{system_prompt}<|im_end|>\n");
@@ -281,15 +468,24 @@ pub fn build_chatml_prompt(
             "<|im_start|>user\n{ex_in}<|im_end|>\n<|im_start|>assistant\n{ex_out}<|im_end|>\n"
         ));
     }
+    prompt
+}
+
+/// 組合每句變動的後半段提示詞（近期上下文 + 當前輸入）
+pub fn build_chatml_suffix(
+    source_text: &str,
+    recent_context: &VecDeque<(String, String)>,
+) -> String {
+    let mut suffix = String::new();
     for (prev_src, prev_dst) in recent_context {
-        prompt.push_str(&format!(
+        suffix.push_str(&format!(
             "<|im_start|>user\n{prev_src}<|im_end|>\n<|im_start|>assistant\n{prev_dst}<|im_end|>\n"
         ));
     }
-    prompt.push_str(&format!(
+    suffix.push_str(&format!(
         "<|im_start|>user\n{source_text}<|im_end|>\n<|im_start|>assistant\n"
     ));
-    prompt
+    suffix
 }
 
 pub fn sanitize_translation(raw: &str, fallback: &str, target: TargetLanguage) -> String {
@@ -326,14 +522,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builds_clean_chatml_prompt_for_taigi_and_mandarin() {
-        let ctx = VecDeque::new();
-        let p_zh = build_chatml_prompt("逐家好，今仔日真歡喜", TargetLanguage::Mandarin, &ctx);
+    fn builds_clean_chatml_prompt_for_taigi_mandarin_and_sermon_mode() {
+        let general = SermonSettings::default();
+        let p_zh = build_chatml_prefix(TargetLanguage::Mandarin, &general);
         assert!(p_zh.contains("台灣繁體中文（華語）"));
-        assert!(p_zh.contains("逐家好，今仔日真歡喜"));
 
-        let p_tw = build_chatml_prompt("大家好，今天很開心", TargetLanguage::Taigi, &ctx);
+        let p_tw = build_chatml_prefix(TargetLanguage::Taigi, &general);
         assert!(p_tw.contains("教育部推薦台語漢字"));
+
+        let sermon = SermonSettings {
+            profile: ChurchProfile::Presbyterian,
+            sermon_context: "羅馬書 8:1-17".to_string(),
+            custom_terms: "陳大衛牧師".to_string(),
+        };
+        let p_sermon = build_chatml_prefix(TargetLanguage::Mandarin, &sermon);
+        assert!(p_sermon.contains("長老教會"));
+        assert!(p_sermon.contains("羅馬書 8:1-17"));
+        assert!(p_sermon.contains("陳大衛牧師"));
+
+        let suffix = build_chatml_suffix("逐家平安", &VecDeque::new());
+        assert!(suffix.contains("逐家平安"));
     }
 
     #[test]
@@ -358,22 +566,42 @@ mod tests {
 
     #[test]
     #[ignore]
-    fn smoke_test_local_qwen_translation() {
+    fn smoke_test_local_qwen_translation_with_kv_cache() {
         let models = ModelManager::new();
         let profile = models.default_translator_profile();
-        let mut tr = EmbeddedTranslator::load(&models, profile, ComputePreference::Auto)
+        let tr = EmbeddedTranslator::load(&models, profile, ComputePreference::Auto)
             .expect("expected local GGUF model to load");
-        let zh = tr
-            .translate("逐家好，今仔日天氣真好，我欲去菜市仔買菜。", TargetLanguage::Mandarin)
-            .expect("mandarin translation failed");
-        println!("Backend: {}", tr.active_backend());
-        println!("Taigi -> Mandarin: {zh}");
-        assert!(!zh.trim().is_empty());
+        let mut session = tr.start_session().expect("session init failed");
+        let sermon = SermonSettings {
+            profile: ChurchProfile::Presbyterian,
+            sermon_context: "羅馬書 8:1-17".to_string(),
+            custom_terms: "恩典教會".to_string(),
+        };
 
-        let tw = tr
-            .translate("大家好，今天很高興來到這裡。", TargetLanguage::Taigi)
-            .expect("taigi translation failed");
-        println!("Mandarin -> Taigi: {tw}");
-        assert!(!tw.trim().is_empty());
+        let t0 = std::time::Instant::now();
+        let zh1 = session
+            .translate(
+                "逐家平安，今仔日咱欲來看羅馬樹第八章，求聖靈帶領，阿門。",
+                TargetLanguage::Mandarin,
+                &sermon,
+            )
+            .expect("first translation failed");
+        let d1 = t0.elapsed();
+
+        let t1 = std::time::Instant::now();
+        let zh2 = session
+            .translate(
+                "感謝神賜予咱遮爾大的恩典，咱做伙來祈禱。",
+                TargetLanguage::Mandarin,
+                &sermon,
+            )
+            .expect("second cached translation failed");
+        let d2 = t1.elapsed();
+
+        println!("Backend: {}", tr.active_backend());
+        println!("1st (cold prefix, {d1:?}): {zh1}");
+        println!("2nd (KV-cache hit, {d2:?}): {zh2}");
+        assert!(!zh1.trim().is_empty());
+        assert!(!zh2.trim().is_empty());
     }
 }

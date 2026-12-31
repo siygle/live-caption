@@ -4,6 +4,7 @@
 
 mod asr;
 mod audio;
+mod church;
 mod hardware;
 mod models;
 mod pipeline;
@@ -100,6 +101,26 @@ impl LiveCaptionEngine {
     /// 切換運算後端策略：`"auto"`（自動偵測 GPU/CPU）或 `"cpu"`（強制純 CPU）
     pub fn set_compute_preference(&self, code: String) {
         self.pipeline.set_compute_preference(&code);
+    }
+
+    /// 切換語音切句延遲模式：`"low_latency"`（5秒低延遲，預設）或 `"accurate"`（10秒長句精準）
+    pub fn set_latency_mode(&self, code: String) {
+        self.pipeline.set_latency_mode(&code);
+    }
+
+    /// 切換基督教講道用語校正模式：`"general"`（一般）、`"presbyterian"`（長老教會）、`"mandarin_church"`（國語教會）
+    pub fn set_church_profile(&self, code: String) {
+        self.pipeline.set_church_profile(&code);
+    }
+
+    /// 設定本日講道主題／經文背景（即時注入 Qwen3-ASR 熱詞與翻譯校正提示詞）
+    pub fn set_sermon_context(&self, text: String) {
+        self.pipeline.set_sermon_context(text);
+    }
+
+    /// 設定自訂專有名詞表（逗號／頓號／換行分隔，如牧師姓名、教會名稱、聖經地名）
+    pub fn set_custom_terms(&self, text: String) {
+        self.pipeline.set_custom_terms(text);
     }
 
     /// 重新設定並重啟區網字幕伺服器埠號

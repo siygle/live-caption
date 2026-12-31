@@ -5,12 +5,13 @@ use anyhow::{Result, anyhow};
 use zhconv::{Variant, zhconv};
 
 /// 內嵌開源語音辨識引擎（sherpa-onnx）：
-/// 同時支援 Whisper 架構（Breeze-ASR-26 / Breeze-ASR-25）與阿里 Qwen3-ASR（0.6B / 1.7B）
+/// 同時支援 Whisper 架構（Breeze-ASR-26 / Breeze-ASR-25）與阿里 Qwen3-ASR（0.6B / 1.7B，支援講道熱詞注入）
 pub struct EmbeddedAsrEngine {
     #[cfg(feature = "ai-engines")]
     recognizer: sherpa_onnx::OfflineRecognizer,
     active_provider: String,
     profile: AsrProfile,
+    hotwords: Option<String>,
 }
 
 impl EmbeddedAsrEngine {
@@ -18,6 +19,7 @@ impl EmbeddedAsrEngine {
         models: &ModelManager,
         profile: AsrProfile,
         pref: ComputePreference,
+        hotwords: Option<String>,
     ) -> Result<Self> {
         let files = models.asr_files(profile);
         if !files.is_complete() {
@@ -27,6 +29,10 @@ impl EmbeddedAsrEngine {
                 models.root_dir().display()
             ));
         }
+
+        let normalized_hotwords = hotwords
+            .map(|h| h.trim().to_string())
+            .filter(|h| !h.is_empty());
 
         #[cfg(feature = "ai-engines")]
         {
@@ -39,6 +45,7 @@ impl EmbeddedAsrEngine {
 
             for provider in candidates {
                 let mut config = sherpa_onnx::OfflineRecognizerConfig::default();
+                let mut hotwords_active = false;
                 match &files {
                     AsrModelFiles::Whisper {
                         encoder,
@@ -62,17 +69,18 @@ impl EmbeddedAsrEngine {
                         tokenizer_dir,
                         ..
                     } => {
+                        hotwords_active = normalized_hotwords.is_some();
                         config.model_config.qwen3_asr = sherpa_onnx::OfflineQwen3ASRModelConfig {
                             conv_frontend: Some(conv_frontend.to_string_lossy().into_owned()),
                             encoder: Some(encoder.to_string_lossy().into_owned()),
                             decoder: Some(decoder.to_string_lossy().into_owned()),
                             tokenizer: Some(tokenizer_dir.to_string_lossy().into_owned()),
-                            max_total_len: 512,
+                            max_total_len: if hotwords_active { 768 } else { 512 },
                             max_new_tokens: 128,
                             temperature: 1e-6,
                             top_p: 0.8,
                             seed: 42,
-                            hotwords: None,
+                            hotwords: normalized_hotwords.clone(),
                         };
                     }
                 }
@@ -83,14 +91,16 @@ impl EmbeddedAsrEngine {
 
                 match sherpa_onnx::OfflineRecognizer::create(&config) {
                     Some(recognizer) => {
+                        let hw_badge = if hotwords_active { " · 熱詞" } else { "" };
                         tracing::info!(
-                            "ASR loaded ({}) with provider={provider}, threads={threads}",
+                            "ASR loaded ({}) with provider={provider}, threads={threads}, hotwords={hotwords_active}",
                             profile.label()
                         );
                         return Ok(Self {
                             recognizer,
-                            active_provider: format!("{provider} · {}", profile.pack_id()),
+                            active_provider: format!("{provider} · {}{hw_badge}", profile.pack_id()),
                             profile,
+                            hotwords: normalized_hotwords,
                         });
                     }
                     None => {
@@ -108,7 +118,7 @@ impl EmbeddedAsrEngine {
 
         #[cfg(not(feature = "ai-engines"))]
         {
-            let _ = (pref, asr_provider_candidates(pref));
+            let _ = (pref, asr_provider_candidates(pref), normalized_hotwords);
             Err(anyhow!(
                 "目前建置未啟用 `ai-engines` feature，無法載入本地 ASR 模型（請使用預設 features 重新編譯）。"
             ))
@@ -122,6 +132,17 @@ impl EmbeddedAsrEngine {
     #[allow(dead_code)]
     pub fn profile(&self) -> AsrProfile {
         self.profile
+    }
+
+    pub fn supports_hotwords(&self) -> bool {
+        matches!(
+            self.profile,
+            AsrProfile::Qwen3Asr06b | AsrProfile::Qwen3Asr17b
+        )
+    }
+
+    pub fn hotwords(&self) -> Option<&str> {
+        self.hotwords.as_deref()
     }
 
     /// 辨識一段 16kHz 單聲道語音，回傳清理後的文字

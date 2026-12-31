@@ -140,6 +140,99 @@ impl ComputePreference {
     }
 }
 
+/// 語音端點切句速度模式（控制 VAD 靜音停頓與單句最長秒數）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LatencyMode {
+    /// 低延遲即時模式：約 0.32 秒停頓切句、單句最長 5 秒（預設，最適合現場講道即時跟上）
+    LowLatency,
+    /// 長句精準模式：約 0.55 秒停頓切句、單句最長 10 秒（語意最完整但出字稍慢）
+    Accurate,
+}
+
+impl LatencyMode {
+    pub fn from_code(code: &str) -> Self {
+        match code.trim().to_ascii_lowercase().as_str() {
+            "accurate" | "long" | "high_accuracy" => Self::Accurate,
+            _ => Self::LowLatency,
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::LowLatency => "low_latency",
+            Self::Accurate => "accurate",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LowLatency => "低延遲即時（5秒切句）",
+            Self::Accurate => "長句精準（10秒切句）",
+        }
+    }
+}
+
+/// 基督教聚會／講道用語校正模式
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChurchProfile {
+    /// 一般日常模式（不套用宗教專詞規則）
+    General,
+    /// 長老教會／台語傳統（上帝、聖神、主日禮拜、祈禱）
+    Presbyterian,
+    /// 國語／一般教會（神、聖靈、主日崇拜、禱告）
+    MandarinChurch,
+}
+
+impl ChurchProfile {
+    pub fn from_code(code: &str) -> Self {
+        match code.trim().to_ascii_lowercase().as_str() {
+            "presbyterian" | "pct" | "taigi_church" => Self::Presbyterian,
+            "mandarin_church" | "church" | "evangelical" => Self::MandarinChurch,
+            _ => Self::General,
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::General => "general",
+            Self::Presbyterian => "presbyterian",
+            Self::MandarinChurch => "mandarin_church",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::General => "一般日常模式",
+            Self::Presbyterian => "長老教會講道（上帝／聖神）",
+            Self::MandarinChurch => "國語教會講道（神／聖靈）",
+        }
+    }
+
+    pub fn is_sermon_mode(self) -> bool {
+        !matches!(self, Self::General)
+    }
+}
+
+/// 講道模式完整設定（宗派用語、本週經文／講題、自訂詞彙）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SermonSettings {
+    pub profile: ChurchProfile,
+    pub sermon_context: String,
+    pub custom_terms: String,
+}
+
+impl Default for SermonSettings {
+    fn default() -> Self {
+        Self {
+            profile: ChurchProfile::General,
+            sermon_context: String::new(),
+            custom_terms: String::new(),
+        }
+    }
+}
+
 /// 單筆即時字幕紀錄
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CaptionEntry {
@@ -151,6 +244,8 @@ pub struct CaptionEntry {
     pub target_label: String,
     pub latency_ms: u64,
     pub backend_note: String,
+    /// `false` 代表第一階段 ASR 即時草稿（翻譯校正中）；`true` 代表已完成最終校正／翻譯
+    pub is_final: bool,
 }
 
 /// 音訊輸入裝置資訊
@@ -230,6 +325,12 @@ pub struct EngineSnapshot {
     pub audience_count: usize,
     pub active_asr_provider: String,
     pub active_llm_backend: String,
+    pub latency_mode: String,
+    pub latency_label: String,
+    pub church_profile: String,
+    pub church_label: String,
+    pub sermon_context: String,
+    pub custom_terms: String,
     pub models_dir: String,
     pub captions: Vec<CaptionEntry>,
     pub total_captions: u64,

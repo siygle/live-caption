@@ -12,6 +12,7 @@ import {
   setColorScheme,
   signal,
 } from "nsh";
+import { Input } from "nsh/base";
 import { FileDialog, Window } from "nsh/desktop";
 import { LiveCaptionEngine } from "livecaption-native";
 import { AudioMeterCanvas } from "./src/components/AudioMeterCanvas";
@@ -21,9 +22,11 @@ import { QrCodeCanvas } from "./src/components/QrCodeCanvas";
 import {
   type AsrProfileCode,
   type AudioDeviceInfo,
+  type ChurchProfileCode,
   type ComputePreferenceCode,
   type EngineSnapshot,
   type HardwareReport,
+  type LatencyModeCode,
   type ModelStatus,
   type NetworkInterfaceInfo,
   type QrMatrixPayload,
@@ -57,10 +60,22 @@ const DEFAULT_SNAPSHOT: EngineSnapshot = {
   audience_count: 0,
   active_asr_provider: "auto",
   active_llm_backend: "auto",
+  latency_mode: "low_latency",
+  latency_label: "低延遲即時（5秒切句）",
+  church_profile: "general",
+  church_label: "一般日常模式",
+  sermon_context: "",
+  custom_terms: "",
   models_dir: "",
   captions: [],
   total_captions: 0,
 };
+
+const CHURCH_OPTIONS: readonly { code: ChurchProfileCode; title: string; desc: string }[] = [
+  { code: "general", title: "一般日常", desc: "一般會議／影音使用，不套用教會專詞" },
+  { code: "presbyterian", title: "長老教會（上帝／聖神）", desc: "台語／長老教會講道，校正聖經與上帝／聖神用語" },
+  { code: "mandarin_church", title: "國語教會（神／聖靈）", desc: "和合本聖經校正，統一使用神／聖靈／弟兄姊妹" },
+];
 
 const TARGET_OPTIONS: readonly { code: TargetLanguageCode; title: string; desc: string }[] = [
   { code: "mandarin", title: "華語（繁體中文）", desc: "台語＋華語夾雜 → 翻成流暢繁體華語" },
@@ -90,6 +105,8 @@ function App() {
     safeParseJson(engine.getQrMatrixJson(), null),
   );
   const computePref = signal<ComputePreferenceCode>("auto");
+  const sermonContextInput = signal("");
+  const customTermsInput = signal("");
   const showModels = signal(false);
   const copiedHint = signal(false);
   const toastMessage = signal<string | null>(null);
@@ -220,6 +237,30 @@ function App() {
     engine.setComputePreference(code);
     hardware.set(safeParseJson(engine.getHardwareReportJson(), null));
     showToast(code === "auto" ? "已切換為自動偵測 GPU / CPU" : "已切換為強制純 CPU 模式");
+    refreshLive();
+  };
+
+  const switchLatencyMode = (code: LatencyModeCode) => {
+    engine.setLatencyMode(code);
+    showToast(
+      code === "low_latency"
+        ? "已切換為低延遲即時切句（5 秒上限，反應最快）"
+        : "已切換為長句精準切句（10 秒上限，語意更完整）",
+    );
+    refreshLive();
+  };
+
+  const switchChurchProfile = (code: ChurchProfileCode) => {
+    engine.setChurchProfile(code);
+    const label = CHURCH_OPTIONS.find((o) => o.code === code)?.title ?? code;
+    showToast(`講道用語校正已切換為：${label}`);
+    refreshLive();
+  };
+
+  const applySermonVocabulary = () => {
+    engine.setSermonContext(sermonContextInput());
+    engine.setCustomTerms(customTermsInput());
+    showToast("已套用本日經文背景與專有名詞（即時生效於翻譯與 Qwen3-ASR 熱詞）");
     refreshLive();
   };
 
@@ -616,10 +657,28 @@ function App() {
                             gap: 6,
                           }}
                         >
-                          <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
-                            <Text class="text-muted-foreground" style={{ fontSize: 11 }}>
-                              {item().timestamp} · {item().target_label}
-                            </Text>
+                          <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
+                            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                              <Text class="text-muted-foreground" style={{ fontSize: 11 }}>
+                                {item().timestamp} · {item().target_label}
+                              </Text>
+                              <If when={item().is_final === false}>
+                                <View
+                                  style={{
+                                    backgroundColor: "#451a03",
+                                    borderColor: "#f59e0b",
+                                    borderWidth: 1,
+                                    paddingHorizontal: 6,
+                                    paddingVertical: 1,
+                                    borderRadius: 999,
+                                  }}
+                                >
+                                  <Text style={{ color: "#fde68a", fontSize: 10, fontWeight: "700" }}>
+                                    初稿 · 校正中
+                                  </Text>
+                                </View>
+                              </If>
+                            </View>
                             <Text class="text-muted-foreground" style={{ fontSize: 11 }}>
                               {item().backend_note}
                               {item().latency_ms > 0 ? ` · ${item().latency_ms}ms` : ""}
@@ -769,6 +828,116 @@ function App() {
                     );
                   }}
                 </Each>
+              </View>
+
+              {/* 基督教聚會講道專用校正模式 */}
+              <View
+                class="bg-card border-border"
+                style={{
+                  borderRadius: 12,
+                  borderWidth: 1,
+                  padding: 14,
+                  gap: 8,
+                }}
+              >
+                <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+                  <Text class="text-foreground" style={{ fontSize: 14, fontWeight: "700" }}>
+                    基督教講道校正模式
+                  </Text>
+                  <If when={snapshot().church_profile !== "general"}>
+                    <View
+                      style={{
+                        backgroundColor: "#14532d",
+                        borderColor: "#22c55e",
+                        borderWidth: 1,
+                        paddingHorizontal: 7,
+                        paddingVertical: 1,
+                        borderRadius: 999,
+                      }}
+                    >
+                      <Text style={{ color: "#86efac", fontSize: 10, fontWeight: "700" }}>
+                        講道校正啟用中
+                      </Text>
+                    </View>
+                  </If>
+                </View>
+
+                <Each of={CHURCH_OPTIONS} key={(opt) => opt.code}>
+                  {(opt) => {
+                    const active = () => snapshot().church_profile === opt().code;
+                    return (
+                      <InteractiveButton
+                        variant="option"
+                        selected={active()}
+                        onPress={() => switchChurchProfile(opt().code)}
+                      >
+                        <View style={{ gap: 2 }}>
+                          <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+                            <Text style={{ color: "#f8fafc", fontSize: 12, fontWeight: "700" }}>
+                              {opt().title}
+                            </Text>
+                            <If when={active()}>
+                              <Text style={{ color: "#bae6fd", fontSize: 10, fontWeight: "700" }}>
+                                ✓ 使用中
+                              </Text>
+                            </If>
+                          </View>
+                          <Text style={{ color: active() ? "#e0f2fe" : "#94a3b8", fontSize: 10 }}>
+                            {opt().desc}
+                          </Text>
+                        </View>
+                      </InteractiveButton>
+                    );
+                  }}
+                </Each>
+
+                <Text class="text-muted-foreground" style={{ fontSize: 11, fontWeight: "600", marginTop: 2 }}>
+                  本日講道主題／經文出處（選填）
+                </Text>
+                <Input
+                  value={sermonContextInput()}
+                  onChange={(e) => sermonContextInput.set(e.value)}
+                  placeholder="例：羅馬書 8:1-17；靠聖靈得勝"
+                  style={{
+                    backgroundColor: "#0f172a",
+                    color: "#f8fafc",
+                    borderColor: "#334155",
+                    borderWidth: 1,
+                    borderRadius: 8,
+                    paddingHorizontal: 10,
+                    paddingVertical: 7,
+                    fontSize: 12,
+                  }}
+                />
+
+                <Text class="text-muted-foreground" style={{ fontSize: 11, fontWeight: "600" }}>
+                  自訂教會專有名詞（逗號分隔，自動注入熱詞）
+                </Text>
+                <Input
+                  value={customTermsInput()}
+                  onChange={(e) => customTermsInput.set(e.value)}
+                  placeholder="例：王牧師, 恩典教會, 客西馬尼, 利未記"
+                  style={{
+                    backgroundColor: "#0f172a",
+                    color: "#f8fafc",
+                    borderColor: "#334155",
+                    borderWidth: 1,
+                    borderRadius: 8,
+                    paddingHorizontal: 10,
+                    paddingVertical: 7,
+                    fontSize: 12,
+                  }}
+                />
+
+                <InteractiveButton
+                  variant="accent"
+                  style={{ alignItems: "center" }}
+                  onPress={applySermonVocabulary}
+                >
+                  <Text style={{ color: "#ffffff", fontSize: 12, fontWeight: "700" }}>
+                    套用本日經文與專有名詞
+                  </Text>
+                </InteractiveButton>
               </View>
 
               {/* 外部音源與系統迴路輸入清單 */}
@@ -935,7 +1104,33 @@ function App() {
                 </View>
 
                 <Text class="text-muted-foreground" style={{ fontSize: 11, fontWeight: "600", marginTop: 2 }}>
-                  3. 運算後端
+                  3. 切句速度（VAD 延遲模式，即時生效）
+                </Text>
+                <View style={{ flexDirection: "row", gap: 6 }}>
+                  <InteractiveButton
+                    variant="chip"
+                    selected={snapshot().latency_mode === "low_latency"}
+                    style={{ flex: 1, alignItems: "center" }}
+                    onPress={() => switchLatencyMode("low_latency")}
+                  >
+                    <Text style={{ color: "#f8fafc", fontSize: 11, fontWeight: "700" }}>
+                      低延遲即時（5秒）
+                    </Text>
+                  </InteractiveButton>
+                  <InteractiveButton
+                    variant="chip"
+                    selected={snapshot().latency_mode === "accurate"}
+                    style={{ flex: 1, alignItems: "center" }}
+                    onPress={() => switchLatencyMode("accurate")}
+                  >
+                    <Text style={{ color: "#f8fafc", fontSize: 11, fontWeight: "700" }}>
+                      長句精準（10秒）
+                    </Text>
+                  </InteractiveButton>
+                </View>
+
+                <Text class="text-muted-foreground" style={{ fontSize: 11, fontWeight: "600", marginTop: 2 }}>
+                  4. 運算後端
                 </Text>
                 <View style={{ flexDirection: "row", gap: 6 }}>
                   <InteractiveButton

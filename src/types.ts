@@ -2,6 +2,8 @@ export type TargetLanguageCode = "mandarin" | "taigi" | "passthrough";
 export type AsrProfileCode = "breeze26" | "qwen3_asr_06b" | "qwen3_asr_17b" | "breeze25";
 export type TranslatorProfileCode = "qwen3b" | "qwen1.5b";
 export type ComputePreferenceCode = "auto" | "cpu";
+export type LatencyModeCode = "low_latency" | "accurate";
+export type ChurchProfileCode = "general" | "presbyterian" | "mandarin_church";
 
 export interface CaptionEntry {
   id: number;
@@ -12,6 +14,7 @@ export interface CaptionEntry {
   target_label: string;
   latency_ms: number;
   backend_note: string;
+  is_final?: boolean;
 }
 
 export interface AudioDeviceInfo {
@@ -78,6 +81,12 @@ export interface EngineSnapshot {
   audience_count: number;
   active_asr_provider: string;
   active_llm_backend: string;
+  latency_mode: LatencyModeCode;
+  latency_label: string;
+  church_profile: ChurchProfileCode;
+  church_label: string;
+  sermon_context: string;
+  custom_terms: string;
   models_dir: string;
   captions: CaptionEntry[];
   total_captions: number;
