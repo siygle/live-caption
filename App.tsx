@@ -85,9 +85,9 @@ const CHURCH_OPTIONS: readonly { code: ChurchProfileCode; title: string; desc: s
 ];
 
 const TARGET_OPTIONS: readonly { code: TargetLanguageCode; title: string; desc: string }[] = [
-  { code: "mandarin", title: "華語（繁體中文）", desc: "台語＋華語夾雜 → 翻成流暢繁體華語" },
-  { code: "taigi", title: "台語（台文漢字）", desc: "華語＋台語夾雜 → 翻成教育部台語漢字" },
-  { code: "passthrough", title: "純辨識（原語直出）", desc: "跳過翻譯模型、延遲最低（純華語適用）" },
+  { code: "mandarin", title: "華語（繁體中文）", desc: "台語＋華語夾雜 → AI 語意校正並翻成流暢繁體華語" },
+  { code: "taigi", title: "台語（台文漢字）", desc: "華語＋台語夾雜 → AI 語意校正並翻成教育部台語漢字" },
+  { code: "passthrough", title: "純辨識（原語直出）", desc: "跳過翻譯與 AI 語意校正模型、延遲最低（僅套用靜態詞表）" },
 ];
 
 function App() {
@@ -985,20 +985,88 @@ function App() {
                   <If when={snapshot().church_profile !== "general"}>
                     <View
                       style={{
-                        backgroundColor: "#14532d",
-                        borderColor: "#22c55e",
+                        backgroundColor:
+                          snapshot().target_language === "passthrough" || !snapshot().translator_ready
+                            ? "#451a03"
+                            : "#14532d",
+                        borderColor:
+                          snapshot().target_language === "passthrough" || !snapshot().translator_ready
+                            ? "#f59e0b"
+                            : "#22c55e",
                         borderWidth: 1,
                         paddingHorizontal: 7,
                         paddingVertical: 1,
                         borderRadius: 999,
                       }}
                     >
-                      <Text style={{ color: "#86efac", fontSize: 10, fontWeight: "700" }}>
-                        講道校正啟用中
+                      <Text
+                        style={{
+                          color:
+                            snapshot().target_language === "passthrough" || !snapshot().translator_ready
+                              ? "#fde68a"
+                              : "#86efac",
+                          fontSize: 10,
+                          fontWeight: "700",
+                        }}
+                      >
+                        {snapshot().target_language === "passthrough"
+                          ? "僅詞表校正（純辨識）"
+                          : !snapshot().translator_ready
+                            ? "僅詞表校正（缺翻譯模型）"
+                            : "AI 語意＋詞表校正中"}
                       </Text>
                     </View>
                   </If>
                 </View>
+
+                <If when={snapshot().church_profile !== "general" && snapshot().target_language === "passthrough"}>
+                  <View
+                    style={{
+                      backgroundColor: "#451a03",
+                      borderColor: "#f59e0b",
+                      borderWidth: 1,
+                      borderRadius: 9,
+                      padding: 9,
+                      gap: 6,
+                    }}
+                  >
+                    <Text style={{ color: "#fde68a", fontSize: 11, lineHeight: 16 }}>
+                      ⚠ 目前上方目標為「純辨識」，已跳過 Qwen 語意校正模型、僅套用固定詞表（如「祖→主」等需靠上下文的同音字不會修正）。
+                    </Text>
+                    <InteractiveButton
+                      variant="primary"
+                      style={{ alignItems: "center", paddingVertical: 5 }}
+                      onPress={() => switchTarget("mandarin")}
+                    >
+                      <Text style={{ color: "#ffffff", fontSize: 11, fontWeight: "700" }}>
+                        切換為「華語」啟用 AI 語意校正
+                      </Text>
+                    </InteractiveButton>
+                  </View>
+                </If>
+
+                <If
+                  when={
+                    snapshot().church_profile !== "general" &&
+                    snapshot().target_language !== "passthrough" &&
+                    !snapshot().translator_ready
+                  }
+                >
+                  <View
+                    style={{
+                      backgroundColor: "#451a03",
+                      borderColor: "#f59e0b",
+                      borderWidth: 1,
+                      borderRadius: 9,
+                      padding: 9,
+                      gap: 4,
+                    }}
+                  >
+                    <Text style={{ color: "#fde68a", fontSize: 11, lineHeight: 16 }}>
+                      ⚠ 尚未下載 Qwen 翻譯模型，目前僅套用固定詞表校正；請至「模型管理」下載 Qwen2.5 以啟用 AI 語意校正。
+                    </Text>
+                  </View>
+                </If>
 
                 <Each of={CHURCH_OPTIONS} key={(opt) => opt.code}>
                   {(opt) => {
