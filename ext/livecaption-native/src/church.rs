@@ -55,6 +55,10 @@ const SERMON_FIXED_TYPOS: &[(&str, &str)] = &[
     ("聖參禮", "聖餐禮"),
     ("新秀學同齡", "新受洗同靈"),
     ("新受洗同齡", "新受洗同靈"),
+    ("新受洗的同齡", "新受洗的同靈"),
+    ("新秀雪同齡", "新受洗同靈"),
+    ("受洗同齡", "受洗同靈"),
+    ("受洗的同齡", "受洗的同靈"),
     ("新秀雪統領", "新受洗同靈"),
     ("新受洗統領", "新受洗同靈"),
     ("安惜日", "安息日"),
@@ -263,29 +267,52 @@ pub fn apply_church_corrections(text: &str, settings: &SermonSettings) -> String
 }
 
 fn apply_contextual_church_corrections(input: &str) -> String {
-    let lower = input.to_ascii_lowercase();
-    if !lower.contains("lobby") {
-        return input.to_string();
-    }
-    const RABBI_CONTEXT_CUES: &[&str] = &[
-        "耶穌", "約翰", "門徒", "夫子", "老師", "稱為", "叫他", "叫祂", "住在哪", "跟從", "跟隨",
-        "翻出來", "意思",
-    ];
-    if !RABBI_CONTEXT_CUES.iter().any(|cue| input.contains(cue)) {
-        return input.to_string();
+    let mut out = input.to_string();
+
+    // 1) 在受洗／聖禮／教會語境下的「同齡」→「同靈」（避免誤改一般年齡討論）
+    if out.contains("同齡") {
+        const FELLOWSHIP_CUES: &[&str] = &[
+            "受洗", "洗腳", "聖餐", "浸禮", "主內", "教會", "禱告", "祈禱", "安息日", "靈恩",
+            "聚會", "傳道", "牧師",
+        ];
+        if FELLOWSHIP_CUES.iter().any(|cue| out.contains(cue)) {
+            out = out.replace("同齡", "同靈");
+        }
     }
 
-    // 以大小寫不敏感方式將獨立的 lobby/Lobby 替換為「拉比」
+    // 2) 講道模式下獨立出現的 Labi / labi（非英文常用詞）一律校正為「拉比」
+    if out.to_ascii_lowercase().contains("labi") {
+        out = replace_ascii_word_ignore_case(&out, "labi", "拉比");
+    }
+
+    // 3) 在福音書／講道語境下，將 Breeze/Whisper 誤辨的獨立 lobby/Lobby 校正為「拉比」
+    if out.to_ascii_lowercase().contains("lobby") {
+        const RABBI_CONTEXT_CUES: &[&str] = &[
+            "耶穌", "約翰", "門徒", "夫子", "老師", "稱為", "稱呼", "叫做", "叫他", "叫祂",
+            "住在哪", "在哪裡", "跟從", "跟隨", "翻出來", "意思", "問", "聖經", "經文", "福音",
+            "安德烈", "彼得", "主", "神", "拉比", "猶太",
+        ];
+        if RABBI_CONTEXT_CUES.iter().any(|cue| out.contains(cue)) {
+            out = replace_ascii_word_ignore_case(&out, "lobby", "拉比");
+        }
+    }
+
+    out
+}
+
+fn replace_ascii_word_ignore_case(input: &str, needle: &str, replacement: &str) -> String {
+    let n_bytes = needle.as_bytes();
+    let n_len = n_bytes.len();
     let mut out = String::with_capacity(input.len());
     let bytes = input.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
-        if i + 5 <= bytes.len() && bytes[i..i + 5].eq_ignore_ascii_case(b"lobby") {
+        if i + n_len <= bytes.len() && bytes[i..i + n_len].eq_ignore_ascii_case(n_bytes) {
             let prev_ascii = i > 0 && bytes[i - 1].is_ascii_alphanumeric();
-            let next_ascii = i + 5 < bytes.len() && bytes[i + 5].is_ascii_alphanumeric();
+            let next_ascii = i + n_len < bytes.len() && bytes[i + n_len].is_ascii_alphanumeric();
             if !prev_ascii && !next_ascii {
-                out.push_str("拉比");
-                i += 5;
+                out.push_str(replacement);
+                i += n_len;
                 continue;
             }
         }
@@ -378,12 +405,12 @@ mod tests {
         );
 
         let fixed2 = apply_church_corrections(
-            "那時約有深圳，門徒叫他Lobby，像比特說的我們有君尊濟世的身分，耶穌藉由洗教來教導我們。",
+            "那時約有深圳，門徒叫他Lobby，什麼叫做Labi，新受洗的同齡與新秀雪同齡，像比特說的我們有君尊濟世的身分，耶穌藉由洗教來教導我們。",
             &settings,
         );
         assert_eq!(
             fixed2,
-            "那時約有申初，門徒叫他拉比，像彼得說的我們有君尊祭司的身分，耶穌藉由洗腳來教導我們。"
+            "那時約有申初，門徒叫他拉比，什麼叫做拉比，新受洗的同靈與新受洗同靈，像彼得說的我們有君尊祭司的身分，耶穌藉由洗腳來教導我們。"
         );
 
         // 非福音語境的深圳、lobby、比特幣不應被誤改

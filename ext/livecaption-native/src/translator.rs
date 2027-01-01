@@ -199,7 +199,9 @@ impl<'a> TranslatorSession<'a> {
         if !has_meaningful_speech_content(cleaned) {
             return Ok(String::new());
         }
-        if target == TargetLanguage::Passthrough {
+        // Issue #16：極短單詞（1～2 個實質字，如「是」「對」「嗯」「阿們」）不送小模型，
+        // 避免 LLM 將其當作對話回覆並幻覺出「好的，十九日才有說。」
+        if target == TargetLanguage::Passthrough || is_too_short_for_llm(cleaned) {
             return Ok(apply_church_corrections(cleaned, sermon));
         }
 
@@ -551,12 +553,47 @@ fn strip_inline_label_prefix(line: &str) -> &str {
     cur
 }
 
+/// 檢查是否為極短口語回應（僅 1～2 個中英數字，如「是」「對」「好」「阿們」），送 LLM 容易誘發對話幻覺
+pub fn is_too_short_for_llm(text: &str) -> bool {
+    let meaningful = text
+        .chars()
+        .filter(|c| c.is_alphanumeric() || ('\u{4E00}'..='\u{9FFF}').contains(c))
+        .count();
+    meaningful <= 2
+}
+
+fn strip_unauthorized_conversational_prefix<'a>(line: &'a str, source: &str) -> &'a str {
+    const CONV_PREFIXES: &[(&str, &str)] = &[
+        ("好的，", "好"),
+        ("好的,", "好"),
+        ("好的。", "好"),
+        ("好，", "好"),
+        ("好,", "好"),
+        ("當然，", "當然"),
+        ("當然,", "當然"),
+        ("沒問題，", "沒問題"),
+        ("明白，", "明白"),
+        ("了解，", "了解"),
+        ("收到，", "收到"),
+    ];
+    let src_trim = source.trim();
+    let mut cur = line.trim();
+    for &(prefix, src_guard) in CONV_PREFIXES {
+        if let Some(rest) = cur.strip_prefix(prefix) {
+            if !src_trim.starts_with(src_guard) {
+                cur = rest.trim();
+            }
+        }
+    }
+    cur
+}
+
 pub fn sanitize_translation(raw: &str, fallback: &str, target: TargetLanguage) -> String {
     let stripped = raw
         .replace("<|im_end|>", "")
         .replace("<|endoftext|>", "");
 
-    // 逐行挑選真正有內容的正文，跳過 LLM 助手前言（如「請稍等，以下是校正後的文字：」）
+    // 逐行挑選真正有內容的正文，跳過 LLM 助手前言（如「請稍等…」「好的，…」）
     let mut candidate: Option<String> = None;
     for raw_line in stripped.lines() {
         let trimmed = raw_line.trim();
@@ -570,10 +607,14 @@ pub fn sanitize_translation(raw: &str, fallback: &str, target: TargetLanguage) -
         if unquoted.is_empty() || is_llm_meta_preamble(unquoted) {
             continue;
         }
-        if !has_meaningful_speech_content(unquoted) {
+        let without_conv = strip_unauthorized_conversational_prefix(unquoted, fallback);
+        if without_conv.is_empty()
+            || is_llm_meta_preamble(without_conv)
+            || !has_meaningful_speech_content(without_conv)
+        {
             continue;
         }
-        candidate = Some(unquoted.to_string());
+        candidate = Some(without_conv.to_string());
         break;
     }
 
@@ -620,8 +661,10 @@ pub fn guard_translation_sanity(
     let src_len = source.chars().count();
     let out_len = translated.chars().count();
 
-    // 防護 1：譯文長度異常暴增（超過原文 2 倍 + 16 字，極高機率是小模型開始自言自語或腦補解釋）
-    if src_len >= 6 && out_len > src_len * 2 + 16 {
+    // 防護 1：譯文長度異常暴增（極高機率是小模型開始自言自語或對短句腦補解釋）
+    if (src_len >= 6 && out_len > src_len * 2 + 16)
+        || (src_len > 0 && src_len < 6 && out_len > src_len * 3 + 6)
+    {
         tracing::warn!(
             "Rejected hallucinated LLM expansion (src={src_len} chars, out={out_len} chars)"
         );
@@ -710,6 +753,18 @@ mod tests {
             ),
             "我們請看第一節第一站記載說，"
         );
+        // Issue #16：過濾未出現於原文的「好的，／當然，」開頭前言；極短單詞跳過 LLM
+        assert_eq!(
+            sanitize_translation("好的，今天我們查考約翰福音。", "今天我們查考約翰福音", TargetLanguage::Mandarin),
+            "今天我們查考約翰福音。"
+        );
+        assert_eq!(
+            sanitize_translation("好的，我們一起禱告。", "好的，我們一起禱告", TargetLanguage::Mandarin),
+            "好的，我們一起禱告。"
+        );
+        assert!(is_too_short_for_llm("是"));
+        assert!(is_too_short_for_llm("阿們。"));
+        assert!(!is_too_short_for_llm("感謝主恩典"));
         // Issue #8：純符號字幕應過濾為空
         assert_eq!(
             sanitize_translation("- - -", "- - -", TargetLanguage::Mandarin),

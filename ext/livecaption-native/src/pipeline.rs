@@ -9,7 +9,7 @@ use crate::qr::encode_qr_matrix;
 use crate::server::{
     BroadcastEvent, CaptionBroadcastServer, generate_access_token, list_lan_interfaces,
 };
-use crate::translator::{EmbeddedTranslator, TranslatorSession};
+use crate::translator::{EmbeddedTranslator, TranslatorSession, is_too_short_for_llm};
 use crate::types::{
     AsrProfile, AudioDeviceInfo, CaptionEntry, ChurchProfile, ComputePreference, EngineSnapshot,
     HardwareReport, LatencyMode, ModelStatus, NetworkInterfaceInfo, QrMatrixPayload, ResourceMode,
@@ -850,7 +850,7 @@ fn dispatch_asr_segment(
     let timestamp = Local::now().format("%H:%M:%S").to_string();
     let asr_provider = asr_engine.active_provider().to_string();
 
-    if target == TargetLanguage::Passthrough {
+    if target == TargetLanguage::Passthrough || is_too_short_for_llm(&corrected_asr) {
         let entry = CaptionEntry {
             id,
             timestamp,

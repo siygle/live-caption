@@ -231,20 +231,9 @@ jobs:
           fi
 
           if [ -n "$VER" ]; then
-            nsh package --target linux -o dist/linux --app-version "$VER"
+            bash scripts/package-linux.sh -o dist/linux --app-version "$VER"
           else
-            nsh package --target linux -o dist/linux
-          fi
-
-          # Bundle sherpa-onnx & onnxruntime shared libraries next to the Linux binary ($ORIGIN rpath)
-          APP_DIR=$(find dist/linux -mindepth 1 -maxdepth 1 -type d | head -n 1 || true)
-          TAR_FILE=$(find dist/linux -maxdepth 1 -type f -name "*.tar.gz" | head -n 1 || true)
-          if [ -n "$SHERPA_ONNX_LIB_DIR" ] && [ -n "$APP_DIR" ]; then
-            echo "Bundling Linux shared libs from $SHERPA_ONNX_LIB_DIR into $APP_DIR"
-            cp -av "$SHERPA_ONNX_LIB_DIR"/libsherpa-onnx*.so* "$SHERPA_ONNX_LIB_DIR"/libonnxruntime*.so* "$APP_DIR"/ 2>/dev/null || true
-            if [ -n "$TAR_FILE" ]; then
-              tar -C dist/linux -czf "$TAR_FILE" "$(basename "$APP_DIR")"
-            fi
+            bash scripts/package-linux.sh -o dist/linux
           fi
 
           ls -lh dist/linux

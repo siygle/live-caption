@@ -299,13 +299,15 @@ pub fn is_unexpected_foreign_language(text: &str) -> bool {
     foreign_hits >= 2
 }
 
-/// 偵測 Qwen3-ASR 是否把熱詞清單本身當成辨識文字輸出
+/// 偵測 Qwen3-ASR 是否把熱詞清單（或其中連續子序列）當成辨識文字輸出
 pub fn is_hotword_leak(text: &str, active_hotwords: Option<&str>) -> bool {
     let Some(hw_str) = active_hotwords else {
         return false;
     };
-    let terms: Vec<&str> = hw_str
-        .split(',')
+    // 先轉為台灣繁體並切分各種分隔符號，避免簡繁差異或空白分隔導致比對漏掉
+    let normalized_hw = to_taiwan_traditional(hw_str);
+    let terms: Vec<&str> = normalized_hw
+        .split(|c: char| matches!(c, ',' | '，' | '、' | ';' | '；' | '\n' | '\r' | '\t') || c.is_whitespace())
         .map(str::trim)
         .filter(|t| t.chars().count() >= 2)
         .collect();
@@ -313,33 +315,69 @@ pub fn is_hotword_leak(text: &str, active_hotwords: Option<&str>) -> bool {
         return false;
     }
 
-    let mut matched_terms = 0usize;
+    let mut matched_positions: Vec<(usize, usize, usize)> = Vec::new(); // (term_idx, byte_start, byte_end)
     let mut matched_chars = 0usize;
-    for term in &terms {
-        if text.contains(term) {
-            matched_terms += 1;
+    for (idx, term) in terms.iter().enumerate() {
+        if let Some(pos) = text.find(term) {
+            matched_positions.push((idx, pos, pos + term.len()));
             matched_chars += term.chars().count();
         }
     }
 
+    let matched_terms = matched_positions.len();
     if matched_terms < 3 {
         return false;
     }
 
-    // 扣除標點與空白後，若超過一半字元都是清單熱詞（或單句內一次出現 >= 4 個清單熱詞且含大量頓號/逗號），判定為熱詞外洩
+    // 訊號 1：高覆蓋率（扣除標點與空白後，>= 45% 字元都屬於清單熱詞）
     let content_chars = text
         .chars()
         .filter(|c| !c.is_whitespace() && !matches!(c, ',' | '，' | '、' | '。' | ';' | '；'))
         .count()
         .max(1);
-
     let list_separators = text
         .chars()
         .filter(|c| matches!(c, ',' | '，' | '、'))
         .count();
 
     let coverage = matched_chars as f32 / content_chars as f32;
-    coverage >= 0.55 || (matched_terms >= 4 && list_separators >= 3 && coverage >= 0.35)
+    if coverage >= 0.45 {
+        return true;
+    }
+
+    // 訊號 2：逗號／頓號列舉模式（>= 3 個熱詞＋>= 2 個頓號／逗號且覆蓋率 >= 28%）
+    if matched_terms >= 3 && list_separators >= 2 && coverage >= 0.28 {
+        return true;
+    }
+
+    // 訊號 3：依出現位置排序，若偵測到 >= 3 個熱詞以極短間隔（<= 4 字元）連續串接（例如「洗腳禮、聖餐禮、浸禮」）
+    // 無論前後是否夾雜其他講道文字，皆判定為熱詞外洩
+    matched_positions.sort_by_key(|&(_, start, _)| start);
+    let mut chain = 1usize;
+    let mut prev_end = matched_positions[0].2;
+    for &(_, start, end) in matched_positions.iter().skip(1) {
+        if start >= prev_end {
+            let gap_chars = text[prev_end..start].chars().count();
+            if gap_chars <= 4 {
+                chain += 1;
+                if chain >= 3 {
+                    return true;
+                }
+            } else {
+                chain = 1;
+            }
+            prev_end = end;
+        } else if end > prev_end {
+            // 相鄰熱詞黏在一起或輕微重疊（如「真耶穌教會洗腳禮」）
+            chain += 1;
+            if chain >= 3 {
+                return true;
+            }
+            prev_end = end;
+        }
+    }
+
+    false
 }
 
 /// 偵測並收斂 ASR／LLM 常見的連續重複詞句迴圈：
@@ -473,6 +511,22 @@ mod tests {
             clean_asr_output_with_hotwords(
                 "耶穌基督、聖靈、阿們、哈利路亞、洗腳禮、聖餐禮、施洗約翰",
                 Some(hw)
+            ),
+            ""
+        );
+        // Issue #14 實測外洩字串（含部分黏連與附在長句尾端的連續熱詞串）
+        let tjc_hw = "真耶穌教會,洗腳禮,聖餐禮,浸禮,安息日,聖靈,靈恩,主所愛的門徒";
+        assert_eq!(
+            clean_asr_output_with_hotwords(
+                "真耶穌教會洗腳禮、聖餐禮、浸禮、安息日、聖靈、靈恩、主所愛的門徒。",
+                Some(tjc_hw)
+            ),
+            ""
+        );
+        assert_eq!(
+            clean_asr_output_with_hotwords(
+                "我們今天聚會一起禱告感謝主恩典，洗腳禮、聖餐禮、浸禮、安息日。",
+                Some(tjc_hw)
             ),
             ""
         );

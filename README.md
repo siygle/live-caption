@@ -87,8 +87,8 @@
      ```bash
      export SHERPA_ONNX_LIB_DIR=/path/to/sherpa-onnx-v2.0.4-linux-x64-shared-lib/lib
      ```
-   - 打包 Linux 發行檔時，請使用 **`nsh package --target linux`**（不要使用 `--target gpui`），並將 `libsherpa-onnx*.so*` 與 `libonnxruntime*.so*` 複製至打包後的 `LiveCaption` 執行檔同層目錄即可直接啟動（無須 `LD_LIBRARY_PATH`）。
-   - 亦支援直接將 `.wav` / `.mp4` / `.mp3` 檔案**拖放至主視窗**開始辨識測試。
+   - 打包 Linux 發行檔時，請直接執行 **`./scripts/package-linux.sh`**（內部會執行 `nsh package --target linux`，並自動將 `libsherpa-onnx*.so*` 與 `libonnxruntime*.so*` 一併包進 `.nsh/out/LiveCaption.tar.gz`，解壓即可直接執行，無須手動複製 `.so` 或設定 `LD_LIBRARY_PATH`）。
+   - 亦支援點選「**路徑匯入**」直接貼上 `.wav` / `.mp4` / `.mp3` 絕對路徑（或於支援的桌面環境拖放至主視窗）開始辨識測試。
 
 ---
 
@@ -106,7 +106,7 @@ cd ext/livecaption-native && cargo test --lib
 
 # 打包獨立安裝版本
 nsh package --target windows          # Windows (.exe + .zip)
-nsh package --target linux            # Linux (GTK4 + .tar.gz)
+./scripts/package-linux.sh            # Linux (GTK4 + 自動隨附 .so 的 .tar.gz)
 nsh package --target macos --sign -   # macOS (.app)
 ```
 

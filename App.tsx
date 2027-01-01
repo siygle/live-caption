@@ -114,6 +114,9 @@ function App() {
   const computePref = signal<ComputePreferenceCode>("auto");
   const sermonContextInput = signal("");
   const customTermsInput = signal("");
+  const showPathImport = signal(false);
+  const manualPathInput = signal("");
+  const draggingFile = signal(false);
   const showModels = signal(false);
   const copiedHint = signal(false);
   const toastMessage = signal<string | null>(null);
@@ -314,15 +317,20 @@ function App() {
   };
 
   const importPathDirect = (pickedPath: string) => {
-    const cleanPath = pickedPath.startsWith("file://")
-      ? decodeURIComponent(pickedPath.replace(/^file:\/\//, ""))
-      : pickedPath;
-    if (!cleanPath) return;
+    const trimmed = pickedPath.trim().replace(/^["']|["']$/g, "");
+    const cleanPath = trimmed.startsWith("file://")
+      ? decodeURIComponent(trimmed.replace(/^file:\/\//, ""))
+      : trimmed;
+    if (!cleanPath) {
+      showToast("請輸入有效的本機影片或音訊檔案路徑");
+      return;
+    }
     const err = engine.analyzeMediaFile(cleanPath);
     if (err) {
       showToast(`檔案測試失敗：${err}`);
     } else {
       showToast("已匯入媒體檔，正在即時辨識與翻譯…");
+      showPathImport.set(false);
     }
     refreshLive();
   };
@@ -416,16 +424,23 @@ function App() {
   return (
     <View
       class="bg-background"
+      onFileDragEnter={() => draggingFile.set(true)}
+      onFileDragLeave={() => draggingFile.set(false)}
       onFileDrop={(e) => {
-        const firstUri = e.uris[0];
+        draggingFile.set(false);
+        const firstUri = e.uris[0] ?? e.links[0];
         if (firstUri) {
           importPathDirect(firstUri);
+        } else {
+          showToast("未偵測到拖放檔案路徑（Linux Wayland 可改用「路徑匯入」貼上路徑）");
         }
       }}
       style={{
         flex: 1,
         padding: 16,
         gap: 12,
+        borderWidth: draggingFile() ? 2 : 0,
+        borderColor: draggingFile() ? "#38bdf8" : "transparent",
       }}
     >
       {/* 頂部主控狀態列 */}
@@ -601,6 +616,16 @@ function App() {
                       </Text>
                     </InteractiveButton>
 
+                    <InteractiveButton
+                      variant="secondary"
+                      selected={showPathImport()}
+                      onPress={() => showPathImport.update((v) => !v)}
+                    >
+                      <Text style={{ color: "#f8fafc", fontSize: 12, fontWeight: "600" }}>
+                        路徑匯入
+                      </Text>
+                    </InteractiveButton>
+
                     <InteractiveButton variant="secondary" onPress={sendDemoCaption}>
                       <Text style={{ color: "#f8fafc", fontSize: 12, fontWeight: "600" }}>
                         推播測試字幕
@@ -621,6 +646,36 @@ function App() {
                     </InteractiveButton>
                   </View>
                 </View>
+
+                <If when={showPathImport()}>
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                    <Input
+                      value={manualPathInput()}
+                      onChange={(e) => manualPathInput.set(e.value)}
+                      onSubmit={(e) => importPathDirect(e.text)}
+                      placeholder="貼上本機檔案絕對路徑，例如 /home/user/sermon.wav（按 Enter 開始）"
+                      style={{
+                        flex: 1,
+                        backgroundColor: "#0f172a",
+                        color: "#f8fafc",
+                        borderColor: "#38bdf8",
+                        borderWidth: 1,
+                        borderRadius: 8,
+                        paddingHorizontal: 10,
+                        paddingVertical: 6,
+                        fontSize: 12,
+                      }}
+                    />
+                    <InteractiveButton
+                      variant="primary"
+                      onPress={() => importPathDirect(manualPathInput())}
+                    >
+                      <Text style={{ color: "#ffffff", fontSize: 12, fontWeight: "700" }}>
+                        開始辨識
+                      </Text>
+                    </InteractiveButton>
+                  </View>
+                </If>
 
                 <AudioMeterCanvas
                   level={() => snapshot().audio_level}
