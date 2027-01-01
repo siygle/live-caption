@@ -164,3 +164,106 @@ void lc_macos_tap_stop(void* raw_handle) {
     }
     free(handle);
 }
+
+typedef void (*lc_device_visitor_t)(
+    const char* name,
+    uint32_t sample_rate,
+    uint16_t channels,
+    uint8_t is_default,
+    void* user_data
+);
+
+// 直接以唯讀 CoreAudio HAL 查詢輸入裝置清單，完全不建立 AUHAL AudioUnit，
+// 避免 cpal 0.15 逐一試探所有虛擬／藍牙／Continuity 裝置時在 AudioUnitSetProperty 永久卡死。
+void lc_macos_list_input_devices(lc_device_visitor_t visitor, void* user_data) {
+    if (!visitor) return;
+    @autoreleasepool {
+        AudioObjectPropertyAddress defaultAddr = {
+            kAudioHardwarePropertyDefaultInputDevice,
+            kAudioObjectPropertyScopeGlobal,
+            kAudioObjectPropertyElementMain
+        };
+        AudioDeviceID defaultID = kAudioObjectUnknown;
+        UInt32 defSize = sizeof(defaultID);
+        AudioObjectGetPropertyData(kAudioObjectSystemObject, &defaultAddr, 0, NULL, &defSize, &defaultID);
+
+        AudioObjectPropertyAddress devicesAddr = {
+            kAudioHardwarePropertyDevices,
+            kAudioObjectPropertyScopeGlobal,
+            kAudioObjectPropertyElementMain
+        };
+        UInt32 dataSize = 0;
+        if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &devicesAddr, 0, NULL, &dataSize) != noErr || dataSize == 0) {
+            return;
+        }
+
+        UInt32 count = dataSize / (UInt32)sizeof(AudioDeviceID);
+        AudioDeviceID* ids = (AudioDeviceID*)calloc(count, sizeof(AudioDeviceID));
+        if (!ids) return;
+
+        if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &devicesAddr, 0, NULL, &dataSize, ids) != noErr) {
+            free(ids);
+            return;
+        }
+
+        for (UInt32 i = 0; i < count; i++) {
+            AudioDeviceID devID = ids[i];
+
+            AudioObjectPropertyAddress streamCfgAddr = {
+                kAudioDevicePropertyStreamConfiguration,
+                kAudioDevicePropertyScopeInput,
+                kAudioObjectPropertyElementMain
+            };
+            UInt32 cfgSize = 0;
+            if (AudioObjectGetPropertyDataSize(devID, &streamCfgAddr, 0, NULL, &cfgSize) != noErr || cfgSize == 0) {
+                continue;
+            }
+            AudioBufferList* bufList = (AudioBufferList*)malloc(cfgSize);
+            if (!bufList) continue;
+
+            UInt32 totalInputChannels = 0;
+            if (AudioObjectGetPropertyData(devID, &streamCfgAddr, 0, NULL, &cfgSize, bufList) == noErr) {
+                for (UInt32 b = 0; b < bufList->mNumberBuffers; b++) {
+                    totalInputChannels += bufList->mBuffers[b].mNumberChannels;
+                }
+            }
+            free(bufList);
+
+            if (totalInputChannels == 0) {
+                continue;
+            }
+
+            AudioObjectPropertyAddress nameAddr = {
+                kAudioObjectPropertyName,
+                kAudioObjectPropertyScopeGlobal,
+                kAudioObjectPropertyElementMain
+            };
+            CFStringRef cfName = NULL;
+            UInt32 nameSize = sizeof(cfName);
+            char nameBuf[512] = {0};
+            if (AudioObjectGetPropertyData(devID, &nameAddr, 0, NULL, &nameSize, &cfName) == noErr && cfName != NULL) {
+                CFStringGetCString(cfName, nameBuf, sizeof(nameBuf), kCFStringEncodingUTF8);
+                CFRelease(cfName);
+            }
+            if (nameBuf[0] == '\0') {
+                snprintf(nameBuf, sizeof(nameBuf), "Audio Input #%u", i + 1);
+            }
+
+            Float64 nominalRate = 48000.0;
+            UInt32 rateSize = sizeof(nominalRate);
+            AudioObjectPropertyAddress rateAddr = {
+                kAudioDevicePropertyNominalSampleRate,
+                kAudioObjectPropertyScopeGlobal,
+                kAudioObjectPropertyElementMain
+            };
+            if (AudioObjectGetPropertyData(devID, &rateAddr, 0, NULL, &rateSize, &nominalRate) != noErr || nominalRate <= 0.0) {
+                nominalRate = 48000.0;
+            }
+
+            uint8_t isDef = (devID == defaultID) ? 1 : 0;
+            visitor(nameBuf, (uint32_t)nominalRate, (uint16_t)totalInputChannels, isDef, user_data);
+        }
+
+        free(ids);
+    }
+}

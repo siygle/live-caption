@@ -30,12 +30,6 @@ pub fn system_audio_supported() -> bool {
 
 /// 列舉系統上所有可用的外部／內建音訊輸入裝置，並在支援迴路擷取的平台上置頂「電腦系統音訊迴路」
 pub fn list_input_devices() -> Vec<AudioDeviceInfo> {
-    let host = cpal::default_host();
-    let default_name = host
-        .default_input_device()
-        .and_then(|d| d.name().ok())
-        .unwrap_or_default();
-
     let mut out = Vec::new();
 
     if system_audio_supported() {
@@ -48,27 +42,39 @@ pub fn list_input_devices() -> Vec<AudioDeviceInfo> {
         });
     }
 
-    let mut physical = Vec::new();
-    if let Ok(devices) = host.input_devices() {
-        for (idx, device) in devices.enumerate() {
-            let name = device
-                .name()
-                .unwrap_or_else(|_| format!("Input Device #{}", idx + 1));
-            let is_default = !default_name.is_empty() && name == default_name;
-            let (sample_rate, channels) = device
-                .default_input_config()
-                .map(|c| (c.sample_rate().0, c.channels()))
-                .unwrap_or((48_000, 1));
+    #[cfg(target_os = "macos")]
+    let mut physical = macos_tap_ffi::list_input_devices_fast();
 
-            physical.push(AudioDeviceInfo {
-                id: name.clone(),
-                name,
-                is_default,
-                sample_rate,
-                channels,
-            });
+    #[cfg(not(target_os = "macos"))]
+    let mut physical = {
+        let host = cpal::default_host();
+        let default_name = host
+            .default_input_device()
+            .and_then(|d| d.name().ok())
+            .unwrap_or_default();
+        let mut list = Vec::new();
+        if let Ok(devices) = host.input_devices() {
+            for (idx, device) in devices.enumerate() {
+                let name = device
+                    .name()
+                    .unwrap_or_else(|_| format!("Input Device #{}", idx + 1));
+                let is_default = !default_name.is_empty() && name == default_name;
+                let (sample_rate, channels) = device
+                    .default_input_config()
+                    .map(|c| (c.sample_rate().0, c.channels()))
+                    .unwrap_or((48_000, 1));
+
+                list.push(AudioDeviceInfo {
+                    id: name.clone(),
+                    name,
+                    is_default,
+                    sample_rate,
+                    channels,
+                });
+            }
         }
-    }
+        list
+    };
 
     physical.sort_by(|a, b| b.is_default.cmp(&a.is_default).then_with(|| a.name.cmp(&b.name)));
     out.extend(physical);
@@ -126,8 +132,8 @@ impl AudioCaptureHandle {
         let host = cpal::default_host();
         let device = match device_id_or_name {
             Some(target) if !target.trim().is_empty() => host
-                .input_devices()
-                .context("無法列舉音訊輸入裝置")?
+                .devices()
+                .context("無法列舉音訊裝置")?
                 .find(|d| d.name().ok().as_deref() == Some(target))
                 .ok_or_else(|| anyhow!("找不到指定的音訊輸入裝置：{target}"))?,
             _ => host
@@ -245,9 +251,10 @@ fn build_cpal_input_stream(
 #[cfg(target_os = "macos")]
 mod macos_tap_ffi {
     use super::*;
-    use std::ffi::c_void;
+    use std::ffi::{CStr, c_char, c_void};
 
     type LcAudioCallback = extern "C" fn(*const f32, u32, u32, *mut c_void);
+    type LcDeviceVisitor = extern "C" fn(*const c_char, u32, u16, u8, *mut c_void);
 
     unsafe extern "C" {
         fn lc_macos_tap_start(
@@ -257,6 +264,41 @@ mod macos_tap_ffi {
             out_status: *mut i32,
         ) -> *mut c_void;
         fn lc_macos_tap_stop(handle: *mut c_void);
+        fn lc_macos_list_input_devices(visitor: LcDeviceVisitor, user_data: *mut c_void);
+    }
+
+    extern "C" fn on_device_visited(
+        name: *const c_char,
+        sample_rate: u32,
+        channels: u16,
+        is_default: u8,
+        user_data: *mut c_void,
+    ) {
+        if name.is_null() || user_data.is_null() {
+            return;
+        }
+        let Ok(name_str) = unsafe { CStr::from_ptr(name) }.to_str() else {
+            return;
+        };
+        let list = unsafe { &mut *(user_data as *mut Vec<AudioDeviceInfo>) };
+        list.push(AudioDeviceInfo {
+            id: name_str.to_string(),
+            name: name_str.to_string(),
+            is_default: is_default != 0,
+            sample_rate,
+            channels,
+        });
+    }
+
+    pub fn list_input_devices_fast() -> Vec<AudioDeviceInfo> {
+        let mut list = Vec::new();
+        unsafe {
+            lc_macos_list_input_devices(
+                on_device_visited,
+                (&mut list as *mut Vec<AudioDeviceInfo>) as *mut c_void,
+            );
+        }
+        list
     }
 
     struct TapContext {

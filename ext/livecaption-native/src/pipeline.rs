@@ -1101,3 +1101,103 @@ fn finalize_fallback(job: LlmJob, note: String) -> CaptionEntry {
         is_final: true,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn e2e_local_pipeline_server_and_sermon_wav() {
+        let t0 = Instant::now();
+        let pipe = LivePipeline::new();
+        println!("LivePipeline::new() took {:?}", t0.elapsed());
+
+        let snap = pipe.snapshot();
+        println!(
+            "server_running={}, port={}, token_required={}, join_url={}, last_error={:?}",
+            snap.server_running, snap.server_port, snap.token_required, snap.join_url, snap.last_error
+        );
+        assert!(snap.server_running, "server should be running: {:?}", snap.last_error);
+        assert!(snap.token_required);
+        assert!(snap.join_url.contains("?token="));
+
+        // 1) 驗證無權杖 HTTP 請求被擋（403）且含安全標頭，帶權杖則 200 回傳 viewer.html
+        let port = snap.server_port;
+        let rt_handle = pipe.runtime_handle();
+        let token_query = snap.join_url.split_once('?').map(|(_, q)| q.to_string()).unwrap();
+        let (s_unauth, h_nosniff, h_csp, s_auth, body_auth) = rt_handle.block_on(async move {
+            let client = reqwest::Client::new();
+            let r1 = client
+                .get(format!("http://127.0.0.1:{port}/api/state"))
+                .send()
+                .await
+                .unwrap();
+            let s1 = r1.status().as_u16();
+            let nosniff = r1
+                .headers()
+                .get("x-content-type-options")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let csp = r1
+                .headers()
+                .get("content-security-policy")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+
+            let r2 = client
+                .get(format!("http://127.0.0.1:{port}/?{token_query}"))
+                .send()
+                .await
+                .unwrap();
+            let s2 = r2.status().as_u16();
+            let body2 = r2.text().await.unwrap();
+            (s1, nosniff, csp, s2, body2)
+        });
+        println!("Unauth /api/state -> HTTP {s_unauth}, nosniff={h_nosniff}, csp_present={}", !h_csp.is_empty());
+        println!("Auth /?token=...  -> HTTP {s_auth}, viewer_html_len={}", body_auth.len());
+        assert_eq!(s_unauth, 403);
+        assert_eq!(h_nosniff, "nosniff");
+        assert!(!h_csp.is_empty());
+        assert_eq!(s_auth, 200);
+        assert!(body_auth.contains("即時語音翻譯字幕"));
+
+        // 2) 驗證本機講道音檔端對端辨識＋講道校正＋Metal LLM 翻譯
+        if let Ok(wav_path) = std::env::var("LIVECAPTION_E2E_WAV") {
+            pipe.set_asr_profile("qwen3_asr_06b");
+            pipe.set_translator_profile("qwen1.5b");
+            pipe.set_target_language("mandarin");
+            pipe.set_church_profile("mandarin_church");
+            pipe.set_sermon_context("羅馬書 8:1-17".to_string());
+            pipe.set_custom_terms("洗腳禮,聖餐禮,阿們".to_string());
+
+            let t_start = Instant::now();
+            pipe.analyze_media_file(wav_path).expect("analyze_media_file failed");
+            for _ in 0..120 {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                let s = pipe.snapshot();
+                if !s.running {
+                    break;
+                }
+            }
+            let final_snap = pipe.snapshot();
+            println!(
+                "E2E audio done in {:?}: status={}, err={:?}, captions={}",
+                t_start.elapsed(),
+                final_snap.status_text,
+                final_snap.last_error,
+                final_snap.captions.len()
+            );
+            for c in &final_snap.captions {
+                println!(
+                    "  [id={} final={} {}ms] orig={} | trans={} | note={}",
+                    c.id, c.is_final, c.latency_ms, c.original, c.translated, c.backend_note
+                );
+            }
+            assert!(!final_snap.captions.is_empty(), "expected at least one caption from sermon wav");
+            assert!(final_snap.captions.iter().all(|c| c.is_final));
+        }
+    }
+}
