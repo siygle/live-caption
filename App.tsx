@@ -78,17 +78,44 @@ const DEFAULT_SNAPSHOT: EngineSnapshot = {
   total_captions: 0,
 };
 
-const CHURCH_OPTIONS: readonly { code: ChurchProfileCode; title: string; desc: string }[] = [
-  { code: "general", title: "一般日常", desc: "一般會議／影音使用，不套用教會專詞" },
-  { code: "presbyterian", title: "長老教會（上帝／聖神）", desc: "台語／長老教會講道，校正聖經與上帝／聖神用語" },
-  { code: "mandarin_church", title: "國語教會（神／聖靈）", desc: "和合本聖經校正，統一使用神／聖靈／弟兄姊妹" },
+const CHURCH_OPTIONS: readonly { code: ChurchProfileCode; short: string; title: string; desc: string }[] = [
+  { code: "general", short: "一般日常", title: "一般日常", desc: "一般會議／影音使用，不套用教會專詞" },
+  { code: "mandarin_church", short: "國語教會", title: "國語教會（神／聖靈）", desc: "和合本聖經校正，統一使用神／聖靈／弟兄姊妹" },
+  { code: "presbyterian", short: "長老教會", title: "長老教會（上帝／聖神）", desc: "台語／長老教會講道，校正聖經與上帝／聖神用語" },
 ];
 
 const TARGET_OPTIONS: readonly { code: TargetLanguageCode; title: string; desc: string }[] = [
-  { code: "mandarin", title: "華語（繁體中文）", desc: "台語＋華語夾雜 → AI 語意校正並翻成流暢繁體華語" },
-  { code: "taigi", title: "台語（台文漢字）", desc: "華語＋台語夾雜 → AI 語意校正並翻成教育部台語漢字" },
-  { code: "passthrough", title: "純辨識（原語直出）", desc: "跳過翻譯與 AI 語意校正模型、延遲最低（僅套用靜態詞表）" },
+  { code: "mandarin", title: "華語字幕（含 AI 錯字校對）", desc: "講華語或台語都能翻成正確繁體華語，自動修掉同音錯字" },
+  { code: "taigi", title: "台語漢字（含 AI 錯字校對）", desc: "翻成教育部台語漢字並依語意校正用字" },
+  { code: "passthrough", title: "極速直出（不跑 AI 校對）", desc: "只把語音轉成字，不修同音錯字（最省資源）" },
 ];
+
+function formatLatencyText(ms: number): string {
+  if (ms <= 0) return "";
+  if (ms >= 1000) return `${(ms / 1000).toFixed(1)} 秒`;
+  return `${ms}ms`;
+}
+
+function getCaptionBadge(item: { is_final?: boolean; backend_note: string }): {
+  label: string;
+  bg: string;
+  border: string;
+  color: string;
+} {
+  if (item.is_final === false) {
+    return { label: "初稿 · 校對中", bg: "#451a03", border: "#f59e0b", color: "#fde68a" };
+  }
+  if (item.backend_note.includes("講道校正")) {
+    return { label: "AI 講道已校對", bg: "#14532d", border: "#22c55e", color: "#86efac" };
+  }
+  if (item.backend_note.includes(" + ")) {
+    return { label: "AI 已校對", bg: "#0c4a6e", border: "#38bdf8", color: "#bae6fd" };
+  }
+  if (item.backend_note.includes("測試")) {
+    return { label: "測試推播", bg: "#1e293b", border: "#64748b", color: "#cbd5e1" };
+  }
+  return { label: "未校對原字", bg: "#1e293b", border: "#475569", color: "#cbd5e1" };
+}
 
 function App() {
   const initialRaw = engine.getSnapshotJson();
@@ -117,6 +144,7 @@ function App() {
   const showPathImport = signal(false);
   const manualPathInput = signal("");
   const draggingFile = signal(false);
+  const showAdvanced = signal(false);
   const showModels = signal(false);
   const copiedHint = signal(false);
   const toastMessage = signal<string | null>(null);
@@ -279,6 +307,35 @@ function App() {
     engine.setChurchProfile(code);
     const label = CHURCH_OPTIONS.find((o) => o.code === code)?.title ?? code;
     showToast(`講道用語校正已切換為：${label}`);
+    refreshLive();
+  };
+
+  const applyPreset = (preset: "mandarin_sermon" | "taigi_sermon" | "fast_raw") => {
+    if (preset === "mandarin_sermon") {
+      engine.setTargetLanguage("mandarin");
+      engine.setChurchProfile("mandarin_church");
+      const preferredAsr: AsrProfileCode = isModelInstalled("qwen3-asr-0.6b")
+        ? "qwen3_asr_06b"
+        : isModelInstalled("qwen3-asr-1.7b")
+          ? "qwen3_asr_17b"
+          : isModelInstalled("breeze-asr-25")
+            ? "breeze25"
+            : "qwen3_asr_06b";
+      engine.setAsrProfile(preferredAsr);
+      showToast("已套用「⛪ 華語講道」：華語字幕＋AI 講道錯字校對");
+    } else if (preset === "taigi_sermon") {
+      engine.setTargetLanguage("mandarin");
+      engine.setChurchProfile("presbyterian");
+      engine.setAsrProfile("breeze26");
+      showToast("已套用「⛪ 台語講道」：台語轉華語＋長老教會語意校對");
+    } else {
+      engine.setTargetLanguage("passthrough");
+      engine.setChurchProfile("general");
+      if (isModelInstalled("qwen3-asr-0.6b")) {
+        engine.setAsrProfile("qwen3_asr_06b");
+      }
+      showToast("已套用「⚡ 會議直出」：極速原字輸出（不跑 AI 校對）");
+    }
     refreshLive();
   };
 
@@ -761,53 +818,56 @@ function App() {
                     }
                   >
                     <Each of={reversedCaptions()} key={(item) => item.id}>
-                      {(item, idx) => (
-                        <View
-                          class={idx() === 0 ? "bg-muted border-primary" : "bg-background border-border"}
-                          style={{
-                            borderRadius: 10,
-                            borderWidth: idx() === 0 ? 1.5 : 1,
-                            padding: 12,
-                            gap: 6,
-                          }}
-                        >
-                          <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
-                            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                              <Text class="text-muted-foreground" style={{ fontSize: 11 }}>
-                                {item().timestamp} · {item().target_label}
-                              </Text>
-                              <If when={item().is_final === false}>
+                      {(item, idx) => {
+                        const badge = () => getCaptionBadge(item());
+                        const latencyText = () => formatLatencyText(item().latency_ms);
+                        return (
+                          <View
+                            class={idx() === 0 ? "bg-muted border-primary" : "bg-background border-border"}
+                            style={{
+                              borderRadius: 10,
+                              borderWidth: idx() === 0 ? 1.5 : 1,
+                              padding: 12,
+                              gap: 6,
+                            }}
+                          >
+                            <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
+                              <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                                <Text class="text-muted-foreground" style={{ fontSize: 11 }}>
+                                  {item().timestamp}
+                                </Text>
                                 <View
                                   style={{
-                                    backgroundColor: "#451a03",
-                                    borderColor: "#f59e0b",
+                                    backgroundColor: badge().bg,
+                                    borderColor: badge().border,
                                     borderWidth: 1,
                                     paddingHorizontal: 6,
                                     paddingVertical: 1,
                                     borderRadius: 999,
                                   }}
                                 >
-                                  <Text style={{ color: "#fde68a", fontSize: 10, fontWeight: "700" }}>
-                                    初稿 · 校正中
+                                  <Text style={{ color: badge().color, fontSize: 10, fontWeight: "700" }}>
+                                    {badge().label}
                                   </Text>
                                 </View>
+                              </View>
+                              <If when={latencyText().length > 0}>
+                                <Text class="text-muted-foreground" style={{ fontSize: 11 }}>
+                                  耗時 {latencyText()}
+                                </Text>
                               </If>
                             </View>
-                            <Text class="text-muted-foreground" style={{ fontSize: 11 }}>
-                              {item().backend_note}
-                              {item().latency_ms > 0 ? ` · ${item().latency_ms}ms` : ""}
+                            <Text class="text-foreground" style={{ fontSize: 18, fontWeight: "700", lineHeight: 26 }}>
+                              {item().translated}
                             </Text>
+                            <If when={item().original !== item().translated}>
+                              <Text class="text-muted-foreground" style={{ fontSize: 12, lineHeight: 18 }}>
+                                原始辨識：{item().original}
+                              </Text>
+                            </If>
                           </View>
-                          <Text class="text-foreground" style={{ fontSize: 18, fontWeight: "700", lineHeight: 26 }}>
-                            {item().translated}
-                          </Text>
-                          <If when={item().original !== item().translated}>
-                            <Text class="text-muted-foreground" style={{ fontSize: 13, lineHeight: 19 }}>
-                              辨識原語：{item().original}
-                            </Text>
-                          </If>
-                        </View>
-                      )}
+                        );
+                      }}
                     </Each>
                   </If>
                 </Scroll>
@@ -925,98 +985,152 @@ function App() {
                 </If>
               </View>
 
-              {/* 目標翻譯語言選擇 */}
+              {/* 整合後的「聚會情境與字幕設定」單一卡片（免懂技術名詞） */}
               <View
                 class="bg-card border-border"
                 style={{
                   borderRadius: 12,
                   borderWidth: 1,
                   padding: 14,
-                  gap: 8,
-                }}
-              >
-                <Text class="text-foreground" style={{ fontSize: 14, fontWeight: "700" }}>
-                  翻譯目標語言（即時生效）
-                </Text>
-                <Each of={TARGET_OPTIONS} key={(opt) => opt.code}>
-                  {(opt) => {
-                    const active = () => snapshot().target_language === opt().code;
-                    return (
-                      <InteractiveButton
-                        variant="option"
-                        selected={active()}
-                        onPress={() => switchTarget(opt().code)}
-                      >
-                        <View style={{ gap: 2 }}>
-                          <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
-                            <Text style={{ color: "#f8fafc", fontSize: 13, fontWeight: "700" }}>
-                              {opt().title}
-                            </Text>
-                            <If when={active()}>
-                              <Text style={{ color: "#bae6fd", fontSize: 11, fontWeight: "700" }}>
-                                ✓ 使用中
-                              </Text>
-                            </If>
-                          </View>
-                          <Text style={{ color: active() ? "#e0f2fe" : "#94a3b8", fontSize: 11 }}>
-                            {opt().desc}
-                          </Text>
-                        </View>
-                      </InteractiveButton>
-                    );
-                  }}
-                </Each>
-              </View>
-
-              {/* 基督教聚會講道專用校正模式 */}
-              <View
-                class="bg-card border-border"
-                style={{
-                  borderRadius: 12,
-                  borderWidth: 1,
-                  padding: 14,
-                  gap: 8,
+                  gap: 10,
                 }}
               >
                 <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
                   <Text class="text-foreground" style={{ fontSize: 14, fontWeight: "700" }}>
-                    基督教講道校正模式
+                    聚會情境與字幕設定
                   </Text>
-                  <If when={snapshot().church_profile !== "general"}>
-                    <View
+                  <View
+                    style={{
+                      backgroundColor:
+                        snapshot().target_language === "passthrough" || !snapshot().translator_ready
+                          ? "#451a03"
+                          : "#14532d",
+                      borderColor:
+                        snapshot().target_language === "passthrough" || !snapshot().translator_ready
+                          ? "#f59e0b"
+                          : "#22c55e",
+                      borderWidth: 1,
+                      paddingHorizontal: 7,
+                      paddingVertical: 1,
+                      borderRadius: 999,
+                    }}
+                  >
+                    <Text
                       style={{
-                        backgroundColor:
+                        color:
                           snapshot().target_language === "passthrough" || !snapshot().translator_ready
-                            ? "#451a03"
-                            : "#14532d",
-                        borderColor:
-                          snapshot().target_language === "passthrough" || !snapshot().translator_ready
-                            ? "#f59e0b"
-                            : "#22c55e",
-                        borderWidth: 1,
-                        paddingHorizontal: 7,
-                        paddingVertical: 1,
-                        borderRadius: 999,
+                            ? "#fde68a"
+                            : "#86efac",
+                        fontSize: 10,
+                        fontWeight: "700",
                       }}
                     >
-                      <Text
-                        style={{
-                          color:
-                            snapshot().target_language === "passthrough" || !snapshot().translator_ready
-                              ? "#fde68a"
-                              : "#86efac",
-                          fontSize: 10,
-                          fontWeight: "700",
-                        }}
+                      {snapshot().target_language === "passthrough"
+                        ? "未開 AI 校對"
+                        : !snapshot().translator_ready
+                          ? "缺校對模型"
+                          : "AI 語意校對中"}
+                    </Text>
+                  </View>
+                </View>
+
+                <Text class="text-muted-foreground" style={{ fontSize: 11, fontWeight: "600" }}>
+                  一鍵套用情境（自動配好模型與校正）
+                </Text>
+                <View style={{ flexDirection: "row", gap: 6 }}>
+                  <InteractiveButton
+                    variant="chip"
+                    selected={
+                      snapshot().target_language === "mandarin" &&
+                      snapshot().church_profile === "mandarin_church"
+                    }
+                    style={{ flex: 1, alignItems: "center" }}
+                    onPress={() => applyPreset("mandarin_sermon")}
+                  >
+                    <Text style={{ color: "#f8fafc", fontSize: 11, fontWeight: "700" }}>
+                      ⛪ 華語講道
+                    </Text>
+                  </InteractiveButton>
+                  <InteractiveButton
+                    variant="chip"
+                    selected={
+                      snapshot().target_language === "mandarin" &&
+                      snapshot().church_profile === "presbyterian"
+                    }
+                    style={{ flex: 1, alignItems: "center" }}
+                    onPress={() => applyPreset("taigi_sermon")}
+                  >
+                    <Text style={{ color: "#f8fafc", fontSize: 11, fontWeight: "700" }}>
+                      ⛪ 台語講道
+                    </Text>
+                  </InteractiveButton>
+                  <InteractiveButton
+                    variant="chip"
+                    selected={
+                      snapshot().target_language === "passthrough" &&
+                      snapshot().church_profile === "general"
+                    }
+                    style={{ flex: 1, alignItems: "center" }}
+                    onPress={() => applyPreset("fast_raw")}
+                  >
+                    <Text style={{ color: "#f8fafc", fontSize: 11, fontWeight: "700" }}>
+                      ⚡ 會議直出
+                    </Text>
+                  </InteractiveButton>
+                </View>
+
+                <Text class="text-muted-foreground" style={{ fontSize: 11, fontWeight: "600" }}>
+                  字幕處理方式
+                </Text>
+                <View style={{ gap: 6 }}>
+                  <Each of={TARGET_OPTIONS} key={(opt) => opt.code}>
+                    {(opt) => {
+                      const active = () => snapshot().target_language === opt().code;
+                      return (
+                        <InteractiveButton
+                          variant="option"
+                          selected={active()}
+                          onPress={() => switchTarget(opt().code)}
+                        >
+                          <View style={{ gap: 2 }}>
+                            <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+                              <Text style={{ color: "#f8fafc", fontSize: 12, fontWeight: "700" }}>
+                                {opt().title}
+                              </Text>
+                              <If when={active()}>
+                                <Text style={{ color: "#bae6fd", fontSize: 10, fontWeight: "700" }}>
+                                  ✓ 使用中
+                                </Text>
+                              </If>
+                            </View>
+                            <Text style={{ color: active() ? "#e0f2fe" : "#94a3b8", fontSize: 10 }}>
+                              {opt().desc}
+                            </Text>
+                          </View>
+                        </InteractiveButton>
+                      );
+                    }}
+                  </Each>
+                </View>
+
+                <Text class="text-muted-foreground" style={{ fontSize: 11, fontWeight: "600" }}>
+                  教會講道用語（選填）
+                </Text>
+                <View style={{ flexDirection: "row", gap: 6 }}>
+                  <Each of={CHURCH_OPTIONS} key={(opt) => opt.code}>
+                    {(opt) => (
+                      <InteractiveButton
+                        variant="chip"
+                        selected={snapshot().church_profile === opt().code}
+                        style={{ flex: 1, alignItems: "center" }}
+                        onPress={() => switchChurchProfile(opt().code)}
                       >
-                        {snapshot().target_language === "passthrough"
-                          ? "僅詞表校正（純辨識）"
-                          : !snapshot().translator_ready
-                            ? "僅詞表校正（缺翻譯模型）"
-                            : "AI 語意＋詞表校正中"}
-                      </Text>
-                    </View>
-                  </If>
+                        <Text style={{ color: "#f8fafc", fontSize: 11, fontWeight: "700" }}>
+                          {opt().short}
+                        </Text>
+                      </InteractiveButton>
+                    )}
+                  </Each>
                 </View>
 
                 <If when={snapshot().church_profile !== "general" && snapshot().target_language === "passthrough"}>
@@ -1031,7 +1145,7 @@ function App() {
                     }}
                   >
                     <Text style={{ color: "#fde68a", fontSize: 11, lineHeight: 16 }}>
-                      ⚠ 目前上方目標為「純辨識」，已跳過 Qwen 語意校正模型、僅套用固定詞表（如「祖→主」等需靠上下文的同音字不會修正）。
+                      ⚠ 目前選在「極速直出」，系統已跳過 AI 語意校對，僅會套用固定詞表。
                     </Text>
                     <InteractiveButton
                       variant="primary"
@@ -1039,7 +1153,7 @@ function App() {
                       onPress={() => switchTarget("mandarin")}
                     >
                       <Text style={{ color: "#ffffff", fontSize: 11, fontWeight: "700" }}>
-                        切換為「華語」啟用 AI 語意校正
+                        改用「華語字幕（含 AI 錯字校對）」
                       </Text>
                     </InteractiveButton>
                   </View>
@@ -1063,87 +1177,62 @@ function App() {
                     }}
                   >
                     <Text style={{ color: "#fde68a", fontSize: 11, lineHeight: 16 }}>
-                      ⚠ 尚未下載 Qwen 翻譯模型，目前僅套用固定詞表校正；請至「模型管理」下載 Qwen2.5 以啟用 AI 語意校正。
+                      ⚠ 尚未下載 AI 校對模型，請點右上角「模型管理」下載 Qwen2.5 才能啟用語意校對。
                     </Text>
                   </View>
                 </If>
 
-                <Each of={CHURCH_OPTIONS} key={(opt) => opt.code}>
-                  {(opt) => {
-                    const active = () => snapshot().church_profile === opt().code;
-                    return (
-                      <InteractiveButton
-                        variant="option"
-                        selected={active()}
-                        onPress={() => switchChurchProfile(opt().code)}
-                      >
-                        <View style={{ gap: 2 }}>
-                          <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
-                            <Text style={{ color: "#f8fafc", fontSize: 12, fontWeight: "700" }}>
-                              {opt().title}
-                            </Text>
-                            <If when={active()}>
-                              <Text style={{ color: "#bae6fd", fontSize: 10, fontWeight: "700" }}>
-                                ✓ 使用中
-                              </Text>
-                            </If>
-                          </View>
-                          <Text style={{ color: active() ? "#e0f2fe" : "#94a3b8", fontSize: 10 }}>
-                            {opt().desc}
-                          </Text>
-                        </View>
-                      </InteractiveButton>
-                    );
-                  }}
-                </Each>
+                <If when={snapshot().church_profile !== "general"}>
+                  <View style={{ gap: 6 }}>
+                    <Text class="text-muted-foreground" style={{ fontSize: 11, fontWeight: "600" }}>
+                      本日經文／講題（選填）
+                    </Text>
+                    <Input
+                      value={sermonContextInput()}
+                      onChange={(e) => sermonContextInput.set(e.value)}
+                      placeholder="例：以弗所書 5:22-29；羅馬書 8 章"
+                      style={{
+                        backgroundColor: "#0f172a",
+                        color: "#f8fafc",
+                        borderColor: "#334155",
+                        borderWidth: 1,
+                        borderRadius: 8,
+                        paddingHorizontal: 10,
+                        paddingVertical: 7,
+                        fontSize: 12,
+                      }}
+                    />
 
-                <Text class="text-muted-foreground" style={{ fontSize: 11, fontWeight: "600", marginTop: 2 }}>
-                  本日講道主題／經文出處（選填）
-                </Text>
-                <Input
-                  value={sermonContextInput()}
-                  onChange={(e) => sermonContextInput.set(e.value)}
-                  placeholder="例：羅馬書 8:1-17；靠聖靈得勝"
-                  style={{
-                    backgroundColor: "#0f172a",
-                    color: "#f8fafc",
-                    borderColor: "#334155",
-                    borderWidth: 1,
-                    borderRadius: 8,
-                    paddingHorizontal: 10,
-                    paddingVertical: 7,
-                    fontSize: 12,
-                  }}
-                />
+                    <Text class="text-muted-foreground" style={{ fontSize: 11, fontWeight: "600" }}>
+                      本場專有名詞（逗號分隔，建議 10 詞內）
+                    </Text>
+                    <Input
+                      value={customTermsInput()}
+                      onChange={(e) => customTermsInput.set(e.value)}
+                      placeholder="例：洗腳禮, 聖餐禮, 王傳道, 恩典教會"
+                      style={{
+                        backgroundColor: "#0f172a",
+                        color: "#f8fafc",
+                        borderColor: "#334155",
+                        borderWidth: 1,
+                        borderRadius: 8,
+                        paddingHorizontal: 10,
+                        paddingVertical: 7,
+                        fontSize: 12,
+                      }}
+                    />
 
-                <Text class="text-muted-foreground" style={{ fontSize: 11, fontWeight: "600" }}>
-                  自訂教會專有名詞（逗號分隔，自動注入熱詞）
-                </Text>
-                <Input
-                  value={customTermsInput()}
-                  onChange={(e) => customTermsInput.set(e.value)}
-                  placeholder="例：王牧師, 恩典教會, 客西馬尼, 利未記"
-                  style={{
-                    backgroundColor: "#0f172a",
-                    color: "#f8fafc",
-                    borderColor: "#334155",
-                    borderWidth: 1,
-                    borderRadius: 8,
-                    paddingHorizontal: 10,
-                    paddingVertical: 7,
-                    fontSize: 12,
-                  }}
-                />
-
-                <InteractiveButton
-                  variant="accent"
-                  style={{ alignItems: "center" }}
-                  onPress={applySermonVocabulary}
-                >
-                  <Text style={{ color: "#ffffff", fontSize: 12, fontWeight: "700" }}>
-                    套用本日經文與專有名詞
-                  </Text>
-                </InteractiveButton>
+                    <InteractiveButton
+                      variant="accent"
+                      style={{ alignItems: "center" }}
+                      onPress={applySermonVocabulary}
+                    >
+                      <Text style={{ color: "#ffffff", fontSize: 12, fontWeight: "700" }}>
+                        套用本場經文與名詞
+                      </Text>
+                    </InteractiveButton>
+                  </View>
+                </If>
               </View>
 
               {/* 外部音源與系統迴路輸入清單 */}
@@ -1221,7 +1310,7 @@ function App() {
                 </If>
               </View>
 
-              {/* 辨識模型、Qwen 翻譯模型與硬體自動偵測 */}
+              {/* 折疊式進階引擎設定（預設收合，平時只顯示一行白話摘要） */}
               <View
                 class="bg-card border-border"
                 style={{
@@ -1231,168 +1320,187 @@ function App() {
                   gap: 8,
                 }}
               >
-                <Text class="text-foreground" style={{ fontSize: 14, fontWeight: "700" }}>
-                  開源模型與硬體加速
-                </Text>
-
-                <Text class="text-muted-foreground" style={{ fontSize: 11, fontWeight: "600" }}>
-                  1. 語音轉文字模型（ASR）
-                </Text>
-                <View style={{ flexDirection: "row", gap: 6 }}>
-                  <InteractiveButton
-                    variant="chip"
-                    selected={snapshot().asr_profile === "breeze26"}
-                    style={{ flex: 1, alignItems: "center" }}
-                    onPress={() => switchAsr("breeze26")}
-                  >
-                    <Text style={{ color: "#f8fafc", fontSize: 11, fontWeight: "700" }}>
-                      {isModelInstalled("breeze-asr-26") ? "✓ " : ""}Breeze-ASR-26 國台語
+                <InteractiveButton
+                  variant="secondary"
+                  selected={showAdvanced()}
+                  onPress={() => showAdvanced.update((v) => !v)}
+                >
+                  <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+                    <Text style={{ color: "#f8fafc", fontSize: 13, fontWeight: "700" }}>
+                      ⚙ 進階引擎設定（模型／速度／硬體）
                     </Text>
-                  </InteractiveButton>
-                  <InteractiveButton
-                    variant="chip"
-                    selected={snapshot().asr_profile === "qwen3_asr_06b"}
-                    style={{ flex: 1, alignItems: "center" }}
-                    onPress={() => switchAsr("qwen3_asr_06b")}
-                  >
-                    <Text style={{ color: "#f8fafc", fontSize: 11, fontWeight: "700" }}>
-                      {isModelInstalled("qwen3-asr-0.6b") ? "✓ " : ""}Qwen3-ASR 0.6B
+                    <Text style={{ color: "#94a3b8", fontSize: 11, fontWeight: "700" }}>
+                      {showAdvanced() ? "▲ 收合" : "▼ 展開"}
                     </Text>
-                  </InteractiveButton>
-                </View>
-                <View style={{ flexDirection: "row", gap: 6 }}>
-                  <InteractiveButton
-                    variant="chip"
-                    selected={snapshot().asr_profile === "qwen3_asr_17b"}
-                    style={{ flex: 1, alignItems: "center" }}
-                    onPress={() => switchAsr("qwen3_asr_17b")}
-                  >
-                    <Text style={{ color: "#f8fafc", fontSize: 11, fontWeight: "700" }}>
-                      {isModelInstalled("qwen3-asr-1.7b") ? "✓ " : ""}Qwen3-ASR 1.7B
-                    </Text>
-                  </InteractiveButton>
-                  <InteractiveButton
-                    variant="chip"
-                    selected={snapshot().asr_profile === "breeze25"}
-                    style={{ flex: 1, alignItems: "center" }}
-                    onPress={() => switchAsr("breeze25")}
-                  >
-                    <Text style={{ color: "#f8fafc", fontSize: 11, fontWeight: "700" }}>
-                      {isModelInstalled("breeze-asr-25") ? "✓ " : ""}Breeze-ASR-25 華語
-                    </Text>
-                  </InteractiveButton>
-                </View>
-
-                <Text class="text-muted-foreground" style={{ fontSize: 11, fontWeight: "600", marginTop: 2 }}>
-                  2. 即時翻譯模型（內嵌 Qwen GGUF）
-                </Text>
-                <View style={{ flexDirection: "row", gap: 6 }}>
-                  <InteractiveButton
-                    variant="chip"
-                    selected={snapshot().translator_profile === "qwen3b"}
-                    style={{ flex: 1, alignItems: "center" }}
-                    onPress={() => switchTranslator("qwen3b")}
-                  >
-                    <Text style={{ color: "#f8fafc", fontSize: 11, fontWeight: "700" }}>
-                      {isModelInstalled("qwen25-3b-gguf") ? "✓ " : ""}Qwen2.5-3B
-                    </Text>
-                  </InteractiveButton>
-                  <InteractiveButton
-                    variant="chip"
-                    selected={snapshot().translator_profile === "qwen1.5b"}
-                    style={{ flex: 1, alignItems: "center" }}
-                    onPress={() => switchTranslator("qwen1.5b")}
-                  >
-                    <Text style={{ color: "#f8fafc", fontSize: 11, fontWeight: "700" }}>
-                      {isModelInstalled("qwen25-1.5b-gguf") ? "✓ " : ""}Qwen2.5-1.5B
-                    </Text>
-                  </InteractiveButton>
-                </View>
-
-                <Text class="text-muted-foreground" style={{ fontSize: 11, fontWeight: "600", marginTop: 2 }}>
-                  3. 切句速度（VAD 延遲模式，即時生效）
-                </Text>
-                <View style={{ flexDirection: "row", gap: 6 }}>
-                  <InteractiveButton
-                    variant="chip"
-                    selected={snapshot().latency_mode === "low_latency"}
-                    style={{ flex: 1, alignItems: "center" }}
-                    onPress={() => switchLatencyMode("low_latency")}
-                  >
-                    <Text style={{ color: "#f8fafc", fontSize: 11, fontWeight: "700" }}>
-                      低延遲即時（5秒）
-                    </Text>
-                  </InteractiveButton>
-                  <InteractiveButton
-                    variant="chip"
-                    selected={snapshot().latency_mode === "accurate"}
-                    style={{ flex: 1, alignItems: "center" }}
-                    onPress={() => switchLatencyMode("accurate")}
-                  >
-                    <Text style={{ color: "#f8fafc", fontSize: 11, fontWeight: "700" }}>
-                      長句精準（10秒）
-                    </Text>
-                  </InteractiveButton>
-                </View>
-
-                <Text class="text-muted-foreground" style={{ fontSize: 11, fontWeight: "600", marginTop: 2 }}>
-                  4. 系統資源配額（保護 PPT／OBS／瀏覽器流暢）
-                </Text>
-                <View style={{ flexDirection: "row", gap: 6 }}>
-                  <InteractiveButton
-                    variant="chip"
-                    selected={snapshot().resource_mode === "friendly"}
-                    style={{ flex: 1, alignItems: "center" }}
-                    onPress={() => switchResourceMode("friendly")}
-                  >
-                    <Text style={{ color: "#f8fafc", fontSize: 11, fontWeight: "700" }}>
-                      背景友善（留核）
-                    </Text>
-                  </InteractiveButton>
-                  <InteractiveButton
-                    variant="chip"
-                    selected={snapshot().resource_mode === "max_performance"}
-                    style={{ flex: 1, alignItems: "center" }}
-                    onPress={() => switchResourceMode("max_performance")}
-                  >
-                    <Text style={{ color: "#f8fafc", fontSize: 11, fontWeight: "700" }}>
-                      全速模式
-                    </Text>
-                  </InteractiveButton>
-                </View>
-
-                <Text class="text-muted-foreground" style={{ fontSize: 11, fontWeight: "600", marginTop: 2 }}>
-                  5. 運算後端
-                </Text>
-                <View style={{ flexDirection: "row", gap: 6 }}>
-                  <InteractiveButton
-                    variant="chip"
-                    selected={computePref() === "auto"}
-                    style={{ flex: 1, alignItems: "center" }}
-                    onPress={() => switchCompute("auto")}
-                  >
-                    <Text style={{ color: "#f8fafc", fontSize: 11, fontWeight: "700" }}>
-                      自動偵測 GPU/CPU
-                    </Text>
-                  </InteractiveButton>
-                  <InteractiveButton
-                    variant="chip"
-                    selected={computePref() === "cpu"}
-                    style={{ flex: 1, alignItems: "center" }}
-                    onPress={() => switchCompute("cpu")}
-                  >
-                    <Text style={{ color: "#f8fafc", fontSize: 11, fontWeight: "700" }}>
-                      強制純 CPU
-                    </Text>
-                  </InteractiveButton>
-                </View>
+                  </View>
+                </InteractiveButton>
 
                 <Text class="text-muted-foreground" style={{ fontSize: 11 }}>
-                  ASR：{snapshot().active_asr_provider}（{snapshot().asr_ready ? "已就緒" : "未下載"}）
+                  語音：{activeAsrMeta().shortName} ｜ 校對：{snapshot().translator_profile === "qwen3b" ? "Qwen2.5-3B" : "Qwen2.5-1.5B"} ｜ {snapshot().resource_mode === "friendly" ? "背景友善" : "全速"}
                 </Text>
-                <Text class="text-muted-foreground" style={{ fontSize: 11 }}>
-                  翻譯：{snapshot().active_llm_backend}（{snapshot().translator_ready ? "已就緒" : "未下載"}）
-                </Text>
+
+                <If when={showAdvanced()}>
+                  <View style={{ gap: 8, marginTop: 4 }}>
+                    <Text class="text-muted-foreground" style={{ fontSize: 11, fontWeight: "600" }}>
+                      1. 語音轉文字模型（ASR）
+                    </Text>
+                    <View style={{ flexDirection: "row", gap: 6 }}>
+                      <InteractiveButton
+                        variant="chip"
+                        selected={snapshot().asr_profile === "breeze26"}
+                        style={{ flex: 1, alignItems: "center" }}
+                        onPress={() => switchAsr("breeze26")}
+                      >
+                        <Text style={{ color: "#f8fafc", fontSize: 11, fontWeight: "700" }}>
+                          {isModelInstalled("breeze-asr-26") ? "✓ " : ""}Breeze-26 台語強
+                        </Text>
+                      </InteractiveButton>
+                      <InteractiveButton
+                        variant="chip"
+                        selected={snapshot().asr_profile === "qwen3_asr_06b"}
+                        style={{ flex: 1, alignItems: "center" }}
+                        onPress={() => switchAsr("qwen3_asr_06b")}
+                      >
+                        <Text style={{ color: "#f8fafc", fontSize: 11, fontWeight: "700" }}>
+                          {isModelInstalled("qwen3-asr-0.6b") ? "✓ " : ""}Qwen3 0.6B 快
+                        </Text>
+                      </InteractiveButton>
+                    </View>
+                    <View style={{ flexDirection: "row", gap: 6 }}>
+                      <InteractiveButton
+                        variant="chip"
+                        selected={snapshot().asr_profile === "qwen3_asr_17b"}
+                        style={{ flex: 1, alignItems: "center" }}
+                        onPress={() => switchAsr("qwen3_asr_17b")}
+                      >
+                        <Text style={{ color: "#f8fafc", fontSize: 11, fontWeight: "700" }}>
+                          {isModelInstalled("qwen3-asr-1.7b") ? "✓ " : ""}Qwen3 1.7B 準
+                        </Text>
+                      </InteractiveButton>
+                      <InteractiveButton
+                        variant="chip"
+                        selected={snapshot().asr_profile === "breeze25"}
+                        style={{ flex: 1, alignItems: "center" }}
+                        onPress={() => switchAsr("breeze25")}
+                      >
+                        <Text style={{ color: "#f8fafc", fontSize: 11, fontWeight: "700" }}>
+                          {isModelInstalled("breeze-asr-25") ? "✓ " : ""}Breeze-25 華語
+                        </Text>
+                      </InteractiveButton>
+                    </View>
+
+                    <Text class="text-muted-foreground" style={{ fontSize: 11, fontWeight: "600", marginTop: 2 }}>
+                      2. AI 校對與翻譯模型（內嵌 Qwen）
+                    </Text>
+                    <View style={{ flexDirection: "row", gap: 6 }}>
+                      <InteractiveButton
+                        variant="chip"
+                        selected={snapshot().translator_profile === "qwen3b"}
+                        style={{ flex: 1, alignItems: "center" }}
+                        onPress={() => switchTranslator("qwen3b")}
+                      >
+                        <Text style={{ color: "#f8fafc", fontSize: 11, fontWeight: "700" }}>
+                          {isModelInstalled("qwen25-3b-gguf") ? "✓ " : ""}Qwen2.5-3B 精準
+                        </Text>
+                      </InteractiveButton>
+                      <InteractiveButton
+                        variant="chip"
+                        selected={snapshot().translator_profile === "qwen1.5b"}
+                        style={{ flex: 1, alignItems: "center" }}
+                        onPress={() => switchTranslator("qwen1.5b")}
+                      >
+                        <Text style={{ color: "#f8fafc", fontSize: 11, fontWeight: "700" }}>
+                          {isModelInstalled("qwen25-1.5b-gguf") ? "✓ " : ""}Qwen2.5-1.5B 快速
+                        </Text>
+                      </InteractiveButton>
+                    </View>
+
+                    <Text class="text-muted-foreground" style={{ fontSize: 11, fontWeight: "600", marginTop: 2 }}>
+                      3. 切句速度（即時生效）
+                    </Text>
+                    <View style={{ flexDirection: "row", gap: 6 }}>
+                      <InteractiveButton
+                        variant="chip"
+                        selected={snapshot().latency_mode === "low_latency"}
+                        style={{ flex: 1, alignItems: "center" }}
+                        onPress={() => switchLatencyMode("low_latency")}
+                      >
+                        <Text style={{ color: "#f8fafc", fontSize: 11, fontWeight: "700" }}>
+                          低延遲即時（5秒）
+                        </Text>
+                      </InteractiveButton>
+                      <InteractiveButton
+                        variant="chip"
+                        selected={snapshot().latency_mode === "accurate"}
+                        style={{ flex: 1, alignItems: "center" }}
+                        onPress={() => switchLatencyMode("accurate")}
+                      >
+                        <Text style={{ color: "#f8fafc", fontSize: 11, fontWeight: "700" }}>
+                          長句精準（10秒）
+                        </Text>
+                      </InteractiveButton>
+                    </View>
+
+                    <Text class="text-muted-foreground" style={{ fontSize: 11, fontWeight: "600", marginTop: 2 }}>
+                      4. 系統資源配額（保護 PPT／OBS／瀏覽器）
+                    </Text>
+                    <View style={{ flexDirection: "row", gap: 6 }}>
+                      <InteractiveButton
+                        variant="chip"
+                        selected={snapshot().resource_mode === "friendly"}
+                        style={{ flex: 1, alignItems: "center" }}
+                        onPress={() => switchResourceMode("friendly")}
+                      >
+                        <Text style={{ color: "#f8fafc", fontSize: 11, fontWeight: "700" }}>
+                          背景友善（留核）
+                        </Text>
+                      </InteractiveButton>
+                      <InteractiveButton
+                        variant="chip"
+                        selected={snapshot().resource_mode === "max_performance"}
+                        style={{ flex: 1, alignItems: "center" }}
+                        onPress={() => switchResourceMode("max_performance")}
+                      >
+                        <Text style={{ color: "#f8fafc", fontSize: 11, fontWeight: "700" }}>
+                          全速模式
+                        </Text>
+                      </InteractiveButton>
+                    </View>
+
+                    <Text class="text-muted-foreground" style={{ fontSize: 11, fontWeight: "600", marginTop: 2 }}>
+                      5. 運算後端
+                    </Text>
+                    <View style={{ flexDirection: "row", gap: 6 }}>
+                      <InteractiveButton
+                        variant="chip"
+                        selected={computePref() === "auto"}
+                        style={{ flex: 1, alignItems: "center" }}
+                        onPress={() => switchCompute("auto")}
+                      >
+                        <Text style={{ color: "#f8fafc", fontSize: 11, fontWeight: "700" }}>
+                          自動偵測 GPU/CPU
+                        </Text>
+                      </InteractiveButton>
+                      <InteractiveButton
+                        variant="chip"
+                        selected={computePref() === "cpu"}
+                        style={{ flex: 1, alignItems: "center" }}
+                        onPress={() => switchCompute("cpu")}
+                      >
+                        <Text style={{ color: "#f8fafc", fontSize: 11, fontWeight: "700" }}>
+                          強制純 CPU
+                        </Text>
+                      </InteractiveButton>
+                    </View>
+
+                    <Text class="text-muted-foreground" style={{ fontSize: 10 }}>
+                      ASR：{snapshot().active_asr_provider}（{snapshot().asr_ready ? "已就緒" : "未下載"}）
+                    </Text>
+                    <Text class="text-muted-foreground" style={{ fontSize: 10 }}>
+                      校對：{snapshot().active_llm_backend}（{snapshot().translator_ready ? "已就緒" : "未下載"}）
+                    </Text>
+                  </View>
+                </If>
               </View>
             </Scroll>
           </View>
