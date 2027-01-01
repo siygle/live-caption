@@ -119,7 +119,7 @@ impl LiveCaptionEngine {
         self.pipeline.set_resource_mode(&code);
     }
 
-    /// 切換基督教講道用語校正模式：`"general"`（一般）、`"presbyterian"`（長老教會）、`"mandarin_church"`（國語教會）
+    /// 切換基督教講道用語校正模式：`"general"`（一般日常）、`"mandarin_church"`（教會講道）
     pub fn set_church_profile(&self, code: String) {
         self.pipeline.set_church_profile(&code);
     }

@@ -1,20 +1,9 @@
-//! 基督教聚會講道專用詞彙、精簡 Qwen3-ASR 熱詞注入、零延遲常見諧音校正與宗派用語設定。
+//! 基督教聚會講道專用詞彙、精簡 Qwen3-ASR 熱詞注入與零延遲常見諧音校正。
 
 use crate::types::{ChurchProfile, SermonSettings, TargetLanguage};
 
 /// 精簡高頻熱詞（嚴格控制在 8 個以內、約 25 tokens，避免 Qwen3-ASR 0.6B 把長熱詞清單當成字幕輸出）
-const COMPACT_PRESBYTERIAN_HOTWORDS: &[&str] = &[
-    "耶穌基督",
-    "上帝",
-    "聖神",
-    "阿們",
-    "哈利路亞",
-    "主日禮拜",
-    "施洗約翰",
-    "福音",
-];
-
-const COMPACT_MANDARIN_CHURCH_HOTWORDS: &[&str] = &[
+const COMPACT_CHURCH_HOTWORDS: &[&str] = &[
     "耶穌基督",
     "聖靈",
     "阿們",
@@ -145,28 +134,8 @@ const SERMON_FIXED_TYPOS: &[(&str, &str)] = &[
     ("耶利米樹", "耶利米書"),
 ];
 
-/// 長老教會／台語教會慣用複合詞正規化（避開「精神／神奇／神經」等非宗教詞）
-const PRESBYTERIAN_SAFE_MAP: &[(&str, &str)] = &[
-    ("聖靈", "聖神"),
-    ("主日崇拜", "主日禮拜"),
-    ("神的國", "上帝的國"),
-    ("神的愛", "上帝的愛"),
-    ("神的恩典", "上帝的恩典"),
-    ("神的話", "上帝的話"),
-    ("神的旨意", "上帝的旨意"),
-    ("神的兒女", "上帝的兒女"),
-    ("神的百姓", "上帝的百姓"),
-    ("神的家", "上帝的家"),
-    ("感謝神", "感謝上帝"),
-    ("讚美神", "讚美上帝"),
-    ("敬畏神", "敬畏上帝"),
-    ("求神", "求上帝"),
-    ("願神", "願上帝"),
-];
-
-/// 國語／一般教會慣用複合詞正規化
-const MANDARIN_CHURCH_SAFE_MAP: &[(&str, &str)] = &[
-    ("聖神", "聖靈"),
+/// 教會慣用複合詞正規化
+const CHURCH_SAFE_MAP: &[(&str, &str)] = &[
     ("弟兄姐妹", "弟兄姊妹"),
 ];
 
@@ -225,12 +194,7 @@ pub fn build_asr_hotwords(settings: &SermonSettings) -> Option<String> {
 
     // 只有當使用者沒有填足自訂詞彙時，才補上少量精煉核心熱詞（不塞入 60 卷聖經清單）
     if settings.profile.is_sermon_mode() && merged.len() < 8 {
-        let fallback_core = match settings.profile {
-            ChurchProfile::Presbyterian => COMPACT_PRESBYTERIAN_HOTWORDS,
-            ChurchProfile::MandarinChurch => COMPACT_MANDARIN_CHURCH_HOTWORDS,
-            ChurchProfile::General => &[],
-        };
-        for &word in fallback_core {
+        for &word in COMPACT_CHURCH_HOTWORDS {
             if merged.len() >= 8 {
                 break;
             }
@@ -261,22 +225,10 @@ pub fn apply_church_corrections(text: &str, settings: &SermonSettings) -> String
     // 上下文安全校正：僅在福音書／講道語境出現時才修正易與日常詞混淆的 lobby → 拉比
     out = apply_contextual_church_corrections(&out);
 
-    match settings.profile {
-        ChurchProfile::Presbyterian => {
-            for &(from, to) in PRESBYTERIAN_SAFE_MAP {
-                if out.contains(from) {
-                    out = out.replace(from, to);
-                }
-            }
+    for &(from, to) in CHURCH_SAFE_MAP {
+        if out.contains(from) {
+            out = out.replace(from, to);
         }
-        ChurchProfile::MandarinChurch => {
-            for &(from, to) in MANDARIN_CHURCH_SAFE_MAP {
-                if out.contains(from) {
-                    out = out.replace(from, to);
-                }
-            }
-        }
-        ChurchProfile::General => {}
     }
 
     out
@@ -350,24 +302,13 @@ pub fn build_sermon_prompt_addon(settings: &SermonSettings, target: TargetLangua
 
     let mut parts: Vec<String> = Vec::new();
 
-    match settings.profile {
-        ChurchProfile::Presbyterian => {
-            let extra = if target == TargetLanguage::Taigi {
-                "長老教會台語講道：優先用上帝、聖神、主日禮拜、祈禱、兄姊、阿們。"
-            } else {
-                "長老教會講道：校正聖經專詞諧音，統一用上帝、聖神、主日禮拜、阿們；不可把洗腳改成洗禮或改寫原意。"
-            };
-            parts.push(extra.to_string());
-        }
-        ChurchProfile::MandarinChurch => {
-            let extra = if target == TargetLanguage::Taigi {
-                "基督教講道：校正聖經與教會專詞（耶穌基督、聖靈、恩典、禱告、阿們）。"
-            } else {
-                "基督教講道：依和合本校正人名地名與教會用語（神、聖靈、洗腳禮、聖餐禮、施洗約翰、彼得、拉比、申初、亞細亞、阿們）；不可把洗腳改洗禮或把申初改升天。"
-            };
-            parts.push(extra.to_string());
-        }
-        ChurchProfile::General => {}
+    if matches!(settings.profile, ChurchProfile::MandarinChurch) {
+        let extra = if target == TargetLanguage::Taigi {
+            "基督教講道：校正聖經與教會專詞（耶穌基督、聖靈、恩典、禱告、阿們）。"
+        } else {
+            "基督教講道：依和合本校正人名地名與教會用語（神、聖靈、洗腳禮、聖餐禮、施洗約翰、彼得、拉比、申初、亞細亞、阿們）；不可把洗腳改洗禮或把申初改升天。"
+        };
+        parts.push(extra.to_string());
     }
 
     if !ctx.is_empty() {
@@ -386,20 +327,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn corrects_common_sermon_homophones_and_presbyterian_terms() {
+    fn corrects_common_sermon_homophones_and_preserves_daily_words() {
         let settings = SermonSettings {
-            profile: ChurchProfile::Presbyterian,
+            profile: ChurchProfile::MandarinChurch,
             sermon_context: "羅馬書 8:1-17".to_string(),
             custom_terms: "陳大衛牧師, 恩典教會".to_string(),
         };
 
         let fixed = apply_church_corrections(
-            "感謝神，我們今天讀羅馬樹，求聖靈帶領主日崇拜，精神很好，阿門。",
+            "感謝神，我們今天讀羅馬樹，求聖靈帶領，精神很好，阿門。",
             &settings,
         );
         assert_eq!(
             fixed,
-            "感謝上帝，我們今天讀羅馬書，求聖神帶領主日禮拜，精神很好，阿們。"
+            "感謝神，我們今天讀羅馬書，求聖靈帶領，精神很好，阿們。"
         );
     }
 

@@ -79,9 +79,8 @@ const DEFAULT_SNAPSHOT: EngineSnapshot = {
 };
 
 const CHURCH_OPTIONS: readonly { code: ChurchProfileCode; short: string; title: string; desc: string }[] = [
-  { code: "general", short: "一般日常", title: "一般日常", desc: "一般會議／影音使用，不套用教會專詞" },
-  { code: "mandarin_church", short: "國語教會", title: "國語教會（神／聖靈）", desc: "和合本聖經校正，統一使用神／聖靈／弟兄姊妹" },
-  { code: "presbyterian", short: "長老教會", title: "長老教會（上帝／聖神）", desc: "台語／長老教會講道，校正聖經與上帝／聖神用語" },
+  { code: "general", short: "關閉（一般日常）", title: "一般日常", desc: "一般會議／影音使用，不套用教會專詞" },
+  { code: "mandarin_church", short: "開啟（教會講道）", title: "教會講道模式", desc: "和合本聖經與教會專詞校正（神／聖靈／主耶穌）" },
 ];
 
 const TARGET_OPTIONS: readonly { code: TargetLanguageCode; title: string; desc: string }[] = [
@@ -325,9 +324,9 @@ function App() {
       showToast("已套用「⛪ 華語講道」：華語字幕＋AI 講道錯字校對");
     } else if (preset === "taigi_sermon") {
       engine.setTargetLanguage("mandarin");
-      engine.setChurchProfile("presbyterian");
+      engine.setChurchProfile("mandarin_church");
       engine.setAsrProfile("breeze26");
-      showToast("已套用「⛪ 台語講道」：台語轉華語＋長老教會語意校對");
+      showToast("已套用「⛪ 台語講道」：台語轉華語＋教會講道語意校對");
     } else {
       engine.setTargetLanguage("passthrough");
       engine.setChurchProfile("general");
@@ -1042,7 +1041,8 @@ function App() {
                     variant="chip"
                     selected={
                       snapshot().target_language === "mandarin" &&
-                      snapshot().church_profile === "mandarin_church"
+                      snapshot().church_profile === "mandarin_church" &&
+                      snapshot().asr_profile !== "breeze26"
                     }
                     style={{ flex: 1, alignItems: "center" }}
                     onPress={() => applyPreset("mandarin_sermon")}
@@ -1055,7 +1055,8 @@ function App() {
                     variant="chip"
                     selected={
                       snapshot().target_language === "mandarin" &&
-                      snapshot().church_profile === "presbyterian"
+                      snapshot().church_profile === "mandarin_church" &&
+                      snapshot().asr_profile === "breeze26"
                     }
                     style={{ flex: 1, alignItems: "center" }}
                     onPress={() => applyPreset("taigi_sermon")}
@@ -1114,7 +1115,7 @@ function App() {
                 </View>
 
                 <Text class="text-muted-foreground" style={{ fontSize: 11, fontWeight: "600" }}>
-                  教會講道用語（選填）
+                  教會講道專詞校正
                 </Text>
                 <View style={{ flexDirection: "row", gap: 6 }}>
                   <Each of={CHURCH_OPTIONS} key={(opt) => opt.code}>

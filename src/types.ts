@@ -4,7 +4,7 @@ export type TranslatorProfileCode = "qwen3b" | "qwen1.5b";
 export type ComputePreferenceCode = "auto" | "cpu";
 export type LatencyModeCode = "low_latency" | "accurate";
 export type ResourceModeCode = "friendly" | "max_performance";
-export type ChurchProfileCode = "general" | "presbyterian" | "mandarin_church";
+export type ChurchProfileCode = "general" | "mandarin_church";
 
 export interface CaptionEntry {
   id: number;

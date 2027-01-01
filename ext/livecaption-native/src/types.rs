@@ -212,17 +212,16 @@ impl LatencyMode {
 pub enum ChurchProfile {
     /// 一般日常模式（不套用宗教專詞規則）
     General,
-    /// 長老教會／台語傳統（上帝、聖神、主日禮拜、祈禱）
-    Presbyterian,
-    /// 國語／一般教會（神、聖靈、主日崇拜、禱告）
+    /// 基督教講道模式（和合本聖經、神、聖靈、聚會專詞校正）
     MandarinChurch,
 }
 
 impl ChurchProfile {
     pub fn from_code(code: &str) -> Self {
         match code.trim().to_ascii_lowercase().as_str() {
-            "presbyterian" | "pct" | "taigi_church" => Self::Presbyterian,
-            "mandarin_church" | "church" | "evangelical" => Self::MandarinChurch,
+            "mandarin_church" | "church" | "sermon" | "christian" | "evangelical" => {
+                Self::MandarinChurch
+            }
             _ => Self::General,
         }
     }
@@ -230,7 +229,6 @@ impl ChurchProfile {
     pub fn code(self) -> &'static str {
         match self {
             Self::General => "general",
-            Self::Presbyterian => "presbyterian",
             Self::MandarinChurch => "mandarin_church",
         }
     }
@@ -238,8 +236,7 @@ impl ChurchProfile {
     pub fn label(self) -> &'static str {
         match self {
             Self::General => "一般日常模式",
-            Self::Presbyterian => "長老教會講道（上帝／聖神）",
-            Self::MandarinChurch => "國語教會講道（神／聖靈）",
+            Self::MandarinChurch => "教會講道模式",
         }
     }
 

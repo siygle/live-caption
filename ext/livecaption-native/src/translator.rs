@@ -422,19 +422,9 @@ pub fn build_chatml_prefix(target: TargetLanguage, sermon: &SermonSettings) -> S
     };
 
     let examples: &[(&str, &str)] = match (target, sermon.profile) {
-        (TargetLanguage::Mandarin, ChurchProfile::Presbyterian) => &[
-            (
-                "逐家平安，今仔日咱欲來看羅馬樹第八章，求聖靈帶領，阿門。",
-                "大家平安，今天我們要來看羅馬書第八章，求聖神帶領，阿們。",
-            ),
-            (
-                "主耶穌用寶血洗淨我們的罪，賜給我們永生。",
-                "主耶穌用寶血洗淨我們的罪，賜給我們永生。",
-            ),
-        ],
         (TargetLanguage::Mandarin, ChurchProfile::MandarinChurch) => &[
             (
-                "逐家平安，今仔日咱欲來看羅馬樹第八章，求聖神帶領，阿門。",
+                "逐家平安，今仔日咱欲來看羅馬樹第八章，求聖靈帶領，阿門。",
                 "大家平安，今天我們要來看羅馬書第八章，求聖靈帶領，阿們。",
             ),
             (
@@ -448,16 +438,6 @@ pub fn build_chatml_prefix(target: TargetLanguage, sermon: &SermonSettings) -> S
                 "大家好，今天天氣真好，我要去菜市場買菜。",
             ),
             ("遮爾貴喔，會使算較俗一點仔無？", "這麼貴喔，可以算便宜一點嗎？"),
-        ],
-        (TargetLanguage::Taigi, ChurchProfile::Presbyterian) => &[
-            (
-                "大家平安，今天我們一起來讀羅馬書第八章，求神帶領。",
-                "逐家平安，今仔日咱做伙來讀羅馬書第八章，求上帝帶領。",
-            ),
-            (
-                "感謝主耶穌的恩典，願聖靈與我們同在，阿們。",
-                "感謝主耶穌的恩典，願聖神佮咱同在，阿們。",
-            ),
         ],
         (TargetLanguage::Taigi, ChurchProfile::MandarinChurch) => &[
             (
@@ -703,12 +683,12 @@ mod tests {
         assert!(p_tw.contains("教育部台語漢字"));
 
         let sermon = SermonSettings {
-            profile: ChurchProfile::Presbyterian,
+            profile: ChurchProfile::MandarinChurch,
             sermon_context: "羅馬書 8:1-17".to_string(),
             custom_terms: "陳大衛牧師".to_string(),
         };
         let p_sermon = build_chatml_prefix(TargetLanguage::Mandarin, &sermon);
-        assert!(p_sermon.contains("長老教會"));
+        assert!(p_sermon.contains("基督教講道"));
         assert!(p_sermon.contains("羅馬書 8:1-17"));
         assert!(p_sermon.contains("陳大衛牧師"));
 
@@ -808,7 +788,7 @@ mod tests {
             .start_session(ResourceMode::Friendly)
             .expect("session init failed");
         let sermon = SermonSettings {
-            profile: ChurchProfile::Presbyterian,
+            profile: ChurchProfile::MandarinChurch,
             sermon_context: "羅馬書 8:1-17".to_string(),
             custom_terms: "恩典教會".to_string(),
         };
